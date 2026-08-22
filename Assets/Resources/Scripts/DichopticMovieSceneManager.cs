@@ -107,11 +107,12 @@ public class DichopticMovieSceneManager : MonoBehaviour
     }
 
     // Start is called once before the first execution of Update after the MonoBehaviour is created
-    void Start()
+    IEnumerator Start()
     {
         versionTextBox.text = "v" + Application.version;
         UpdateTimeWatchedText(0);
         RestoreInitialSettingsFromPersistance();
+        yield return BundledMovieInstaller.InstallMissingMovies();
         PopulateMovieDropdown();
         StartCoroutine(RunBlobChangeTimer());
     }
