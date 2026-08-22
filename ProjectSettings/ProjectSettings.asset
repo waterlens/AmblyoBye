@@ -169,7 +169,7 @@ PlayerSettings:
   androidMaxAspectRatio: 2.4
   androidMinAspectRatio: 1
   applicationIdentifier:
-    Android: com.amblyobye.amblyobye
+    Android: org.waterlens.amblyobye
     Standalone: com.Unity-Technologies.VR-Template
   buildNumber:
     Standalone: 0
