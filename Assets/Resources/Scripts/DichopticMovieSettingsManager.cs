@@ -9,13 +9,15 @@ public class DichopticMovieSettingsManager
         public float BlobScaleValue;
         public float BlobGreyColorValue;
         public float BlobTimerValue;
+        public bool ShowFrameRate;
     }
 
     private const string SETTINGS_FILENAME = "DichopticMovieSettings.cfg";
 
     private DichopticMovieSettingsStruct _dichopticMovieSettings;
 
-    public DichopticMovieSettingsManager(float eyeBiasValue, float blobScaleValue, float blobGreyColorValue, float blobTimerValue)
+    public DichopticMovieSettingsManager(float eyeBiasValue, float blobScaleValue, float blobGreyColorValue,
+        float blobTimerValue, bool showFrameRate = false)
     {
         _dichopticMovieSettings = new DichopticMovieSettingsStruct
         {
@@ -23,6 +25,7 @@ public class DichopticMovieSettingsManager
             BlobScaleValue = blobScaleValue,
             BlobGreyColorValue = blobGreyColorValue,
             BlobTimerValue = blobTimerValue,
+            ShowFrameRate = showFrameRate,
         };
     }
 
@@ -76,6 +79,12 @@ public class DichopticMovieSettingsManager
         StoreSettings();
     }
 
+    public void SetShowFrameRate(bool value)
+    {
+        _dichopticMovieSettings.ShowFrameRate = value;
+        StoreSettings();
+    }
+
     public float GetEyeBiasValue()
     {
         return _dichopticMovieSettings.EyeBiasValue;
@@ -94,5 +103,10 @@ public class DichopticMovieSettingsManager
     public float GetBlobTimerValue()
     {
         return _dichopticMovieSettings.BlobTimerValue;
+    }
+
+    public bool GetShowFrameRate()
+    {
+        return _dichopticMovieSettings.ShowFrameRate;
     }
 }
