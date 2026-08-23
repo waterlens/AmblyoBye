@@ -56,7 +56,7 @@
         "temp/": true,
         "Temp/": true
     },
-    "dotnet.defaultSolution": "AmblyoBye.sln",
+    "dotnet.defaultSolution": "AmblyoBye.slnx",
     "editor.formatOnSave": true,
     "dotnet.preferCSharpExtension": true
 }
