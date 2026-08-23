@@ -61,6 +61,8 @@ public class DichopticMovieSceneManager : MonoBehaviour
     private float blobTimerDuration = 10;
     private bool isCameraInit = false;
     private DichopticMovieSettingsManager settingsManager = null;
+    private Slider blobOpacitySlider;
+    private Slider luminanceSlider;
 
     private DailyUsageTracker usageTracker = null;
 
@@ -111,6 +113,7 @@ public class DichopticMovieSceneManager : MonoBehaviour
     {
         versionTextBox.text = "v" + Application.version;
         UpdateTimeWatchedText(0);
+        InitializeBlobVisualControlsUI();
         RestoreInitialSettingsFromPersistance();
         PopulateMovieDropdown();
         StartCoroutine(RunBlobChangeTimer());
@@ -135,12 +138,27 @@ public class DichopticMovieSceneManager : MonoBehaviour
         totalPlayedTimeTextBox.text = $"Watched: {t.Hours}h {t.Minutes:D2} min";
     }
 
+    private void InitializeBlobVisualControlsUI()
+    {
+        blobOpacitySlider = FindNamedComponent<Slider>(settingsUI, "Blob Opacity Slider");
+        luminanceSlider = FindNamedComponent<Slider>(settingsUI, "Luminance Slider");
+        blobOpacitySlider.onValueChanged.AddListener(ChangeBlobOpacity);
+        luminanceSlider.onValueChanged.AddListener(ChangeLuminance);
+    }
+
+    private static T FindNamedComponent<T>(GameObject root, string objectName) where T : Component
+    {
+        return Array.Find(root.GetComponentsInChildren<T>(true), component => component.gameObject.name == objectName);
+    }
+
     private void RestoreInitialSettingsFromPersistance()
     {
         settingsManager = new DichopticMovieSettingsManager(eyeBiasSlider.GetComponent<Slider>().value,
                                                     blobScaleSlider.GetComponent<Slider>().value,
                                                     blobGrayColorSlider.GetComponent<Slider>().value,
-                                                    blobTimerSlider.GetComponent<Slider>().value);
+                                                    blobTimerSlider.GetComponent<Slider>().value,
+                                                    blobOpacityValue: blobOpacitySlider.value,
+                                                    luminanceValue: luminanceSlider.value);
         settingsManager.TryRestore();
         RestoreSettingsPanelFromManager(settingsManager);
     }
@@ -181,6 +199,8 @@ public class DichopticMovieSceneManager : MonoBehaviour
         HandleChangeEyeBiasValue(settingsManager.GetEyeBiasValue());
         HandleChangeBlobScale(settingsManager.GetBlobScaleValue());
         HandleChangeBlobGreyValue(settingsManager.GetBlobGreyColorValue());
+        HandleChangeBlobOpacity(settingsManager.GetBlobOpacityValue());
+        HandleChangeLuminance(settingsManager.GetLuminanceValue());
         HandleChangeBlobTimerValue(settingsManager.GetBlobTimerValue());
     }
 
@@ -224,6 +244,18 @@ public class DichopticMovieSceneManager : MonoBehaviour
         HandleChangeBlobGreyValue(greyColorValue);
     }
 
+    private void ChangeBlobOpacity(float blobOpacity)
+    {
+        settingsManager?.SetBlobOpacityValue(blobOpacity);
+        HandleChangeBlobOpacity(blobOpacity);
+    }
+
+    private void ChangeLuminance(float luminance)
+    {
+        settingsManager?.SetLuminanceValue(luminance);
+        HandleChangeLuminance(luminance);
+    }
+
     public void ChangeBlobTimerValue()
     {
         float blobTimerValue = blobTimerSlider.GetComponent<Slider>().value;
@@ -251,6 +283,20 @@ public class DichopticMovieSceneManager : MonoBehaviour
         blobGrayColorSlider.GetComponent<Slider>().value = greyColorValue;
         blobGrayColorSlider.GetComponentInChildren<TextMeshProUGUI>().text = greyColorValue.ToString("0");
         dichopticFilterMaterial.SetColor("_BlobColor", new Color(greyColorValue / 255, greyColorValue / 255, greyColorValue / 255, 0));
+    }
+
+    private void HandleChangeBlobOpacity(float blobOpacity)
+    {
+        blobOpacitySlider.SetValueWithoutNotify(blobOpacity);
+        blobOpacitySlider.GetComponentInChildren<TextMeshProUGUI>().text = blobOpacity.ToString("0.00");
+        dichopticFilterMaterial.SetFloat("_BlobOpacity", blobOpacity);
+    }
+
+    private void HandleChangeLuminance(float luminance)
+    {
+        luminanceSlider.SetValueWithoutNotify(luminance);
+        luminanceSlider.GetComponentInChildren<TextMeshProUGUI>().text = luminance.ToString("0.00");
+        dichopticFilterMaterial.SetFloat("_Luminance", luminance);
     }
 
     private void HandleChangeBlobTimerValue(float blobTimerValue)
