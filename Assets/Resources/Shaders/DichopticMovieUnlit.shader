@@ -38,7 +38,7 @@ Shader "AmblyoBye/Dichoptic Movie Unlit"
         CBUFFER_END
 
         static const float DICHOPTIC_FEATHER_HALF_WIDTH = 0.05;
-        static const float DICHOPTIC_OVERLAP = 0.01;
+        static const float DICHOPTIC_OVERLAP = 0.0;
 
         struct DichopticAttributes
         {
