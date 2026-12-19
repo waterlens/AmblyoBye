@@ -1,10 +1,16 @@
 using System;
 using System.Collections.Generic;
-using UnityEngine;
-using TMPro;
-using XCharts.Runtime;
 using System.Globalization;
+using TMPro;
+using UnityEngine;
+using XCharts.Runtime;
 
+/// <summary>Bar chart of the old interface. The prefabs refer to it; the app shows ProgressStatsView instead.</summary>
+/// <remarks>
+/// Hides itself before the chart below it wakes up, and then costs nothing: the statistics are read when it is shown. For the
+/// execution order see ConfirmationDialog.
+/// </remarks>
+[DefaultExecutionOrder(-1100)]
 public class StatsGraph : MonoBehaviour
 {
     [Header("UI (Data source)")]
@@ -14,17 +20,15 @@ public class StatsGraph : MonoBehaviour
     [Header("Chart")]
     [SerializeField] private BarChart barChart;
 
-
-    private DailyUsageTracker tracker;
-
     private List<DailyUsageTracker.DailyUsage> usage = new();
     private List<int> years = new();
     private List<int> months = new();
     private bool suppressDropdownEvents;
 
+    private static DailyUsageTracker Tracker => DailyUsageTracker.Shared;
+
     private void Awake()
     {
-        tracker = new DailyUsageTracker();
         gameObject.SetActive(false);
     }
 
@@ -64,12 +68,12 @@ public class StatsGraph : MonoBehaviour
     {
         suppressDropdownEvents = true;
 
-        years = tracker.GetYearsWithData();
+        years = Tracker.GetYearsWithData();
         yearDropdown.ClearOptions();
 
         if (years.Count == 0)
         {
-            years.Add(DateTime.UtcNow.Year);
+            years.Add(DateTime.Now.Year);
         }
 
         years.Sort();
@@ -95,12 +99,12 @@ public class StatsGraph : MonoBehaviour
     {
         suppressDropdownEvents = true;
 
-        months = tracker.GetMonthsWithData(year);
+        months = Tracker.GetMonthsWithData(year);
         monthDropdown.ClearOptions();
 
         if (months.Count == 0)
         {
-            months.Add(DateTime.UtcNow.Month);
+            months.Add(DateTime.Now.Month);
         }
 
         months.Sort();
@@ -126,14 +130,12 @@ public class StatsGraph : MonoBehaviour
         LoadSelectedMonthAndRebuild();
     }
 
-
     private void OnYearChanged(int _)
     {
         if (!suppressDropdownEvents)
         {
             PopulateMonthDropdown(GetSelectedYear());
         }
-
     }
 
     private void OnMonthChanged(int _)
@@ -154,10 +156,9 @@ public class StatsGraph : MonoBehaviour
     // Chart
     // ----------------------------
 
-
     public void LoadSelectedMonthAndRebuild()
     {
-        usage = tracker.GetMonthlyUsage(GetSelectedYear(), GetSelectedMonth());
+        usage = Tracker.GetMonthlyUsage(GetSelectedYear(), GetSelectedMonth());
         Rebuild();
     }
 
@@ -167,7 +168,6 @@ public class StatsGraph : MonoBehaviour
         if (usage == null || usage.Count == 0)
         {
             return;
-
         }
 
         for (int i = 0; i < usage.Count; i++)
@@ -178,5 +178,4 @@ public class StatsGraph : MonoBehaviour
 
         barChart.RefreshChart();
     }
-
 }

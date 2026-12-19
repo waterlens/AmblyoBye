@@ -1,14 +1,14 @@
-using System.Collections;
+using System;
+using TMPro;
 using UnityEngine;
 using UnityEngine.UI;
-using UnityEngine.Video;
-using TMPro;
-using System.Collections.Generic;
-using System.IO;
-using System;
-using UnityEngine.XR;
-using UnityEngine.XR.Interaction.Toolkit.UI;
 
+/// <summary>Yes or no question of the old interface. The prefabs refer to it; the app itself asks through ModalDialogView.</summary>
+/// <remarks>
+/// Hides itself before anything below it wakes up, and then costs nothing. The execution order is what makes that work: an object
+/// that is hidden by somebody else first would run Awake only when it is shown, and hide again.
+/// </remarks>
+[DefaultExecutionOrder(-1100)]
 public class ConfirmationDialog : MonoBehaviour
 {
     [Header("UI")]
@@ -34,8 +34,10 @@ public class ConfirmationDialog : MonoBehaviour
 
     private void Resolve(bool result)
     {
-        gameObject.SetActive(false);
-        _onResult?.Invoke(result);
+        // Cleared first: the answer may lead to the next question.
+        Action<bool> onResult = _onResult;
         _onResult = null;
+        gameObject.SetActive(false);
+        onResult?.Invoke(result);
     }
 }

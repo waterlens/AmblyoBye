@@ -1,4 +1,3 @@
-using System;
 using System.Collections;
 using TMPro;
 using UnityEngine;
@@ -8,11 +7,14 @@ using UnityEngine.Video;
 namespace Unity.VRTemplate
 {
     /// <summary>
-    /// Connects a UI slider control to a video player, allowing users to scrub to a particular time in th video.
+    /// Connects a UI slider control to a video player, allowing users to scrub to a particular time in the video.
+    /// Does nothing while it is disabled, also when a button or event trigger still calls it.
     /// </summary>
     [RequireComponent(typeof(VideoPlayer))]
     public class VideoTimeScrubControl : MonoBehaviour
     {
+        const float k_JumpTimeout = 2f;
+
         [SerializeField]
         [Tooltip("Video play/pause button GameObject")]
         GameObject m_ButtonPlayOrPause;
@@ -41,113 +43,97 @@ namespace Unity.VRTemplate
         [Tooltip("If checked, the slider will fade off after a few seconds. If unchecked, the slider will remain on.")]
         bool m_HideSliderAfterFewSeconds;
 
-        bool m_IsDragging;
-        bool m_VideoJumpPending;
-        long m_LastFrameBeforeScrub;
+        readonly char[] m_TimeText = new char[32];
         VideoPlayer m_VideoPlayer;
+        bool m_IsDragging;
+        bool m_IsJumping;
+        double m_JumpTarget;
+        float m_JumpDeadline;
+        int m_ShownTime = -1;
+        int m_ShownLength = -1;
+
+        void Awake()
+        {
+            m_VideoPlayer = GetComponent<VideoPlayer>();
+        }
 
         void Start()
         {
-            m_VideoPlayer = GetComponent<VideoPlayer>();
-            m_ButtonPlayOrPauseIcon.sprite = m_IconPause;
-            m_ButtonPlayOrPause.SetActive(false);
-
-            if (m_ButtonPlayOrPause != null)
-            {
-                m_ButtonPlayOrPause.SetActive(false);
-            }
+            SetPlayButtonVisible(false);
         }
 
         void OnEnable()
         {
-            if (m_VideoPlayer != null)
+            m_IsDragging = false;
+            m_IsJumping = false;
+            m_ShownTime = -1;
+            if (m_Slider != null)
             {
-                m_VideoPlayer.frame = 0;
-                VideoPlay(); // Ensures correct UI state update if paused.
+                m_Slider.gameObject.SetActive(true);
+                if (m_HideSliderAfterFewSeconds)
+                {
+                    StartCoroutine(HideSliderAfterSeconds());
+                }
             }
+        }
 
-            m_Slider.value = 0.0f;
-            m_Slider.onValueChanged.AddListener(OnSliderValueChange);
-            m_Slider.gameObject.SetActive(true);
-            if (m_HideSliderAfterFewSeconds)
-            {
-                StartCoroutine(HideSliderAfterSeconds());
-            }
+        void OnDisable()
+        {
+            StopAllCoroutines();
         }
 
         void Update()
         {
-            if (m_VideoJumpPending)
-            {
-                // We're trying to jump to a new position, but we're checking to make sure the video player is updated to our new jump frame.
-                if (m_LastFrameBeforeScrub == m_VideoPlayer.frame)
-                    return;
+            UpdateIcon(m_VideoPlayer.isPlaying);
 
-                // If the video player has been updated with desired jump frame, reset these values.
-                m_LastFrameBeforeScrub = long.MinValue;
-                m_VideoJumpPending = false;
-            }
-
-            if (!m_IsDragging && !m_VideoJumpPending)
+            double length = m_VideoPlayer.length;
+            double time = m_IsDragging && m_Slider != null ? m_Slider.value * length : m_VideoPlayer.time;
+            if (m_IsJumping)
             {
-                if (m_VideoPlayer.frameCount > 0)
-                {
-                    var progress = (float)m_VideoPlayer.frame / m_VideoPlayer.frameCount;
-                    m_Slider.value = progress;
-                }
+                // The video player reports the old time until it shows the new picture.
+                m_IsJumping = System.Math.Abs(time - m_JumpTarget) > 1.0 && Time.unscaledTime < m_JumpDeadline;
+                time = m_IsJumping ? m_JumpTarget : time;
             }
 
-            if (m_VideoPlayer.isPlaying)
+            if (!m_IsDragging && m_Slider != null && m_Slider.isActiveAndEnabled)
             {
-                m_ButtonPlayOrPauseIcon.sprite = m_IconPause;
+                m_Slider.SetValueWithoutNotify(length > 0.0 ? (float)(time / length) : 0f);
             }
-            else
-            {
-                m_ButtonPlayOrPauseIcon.sprite = m_IconPlay;
-            }
+
+            UpdateTimeText((int)time, (int)length);
         }
 
         public void OnPointerDown()
         {
-            m_VideoJumpPending = true;
-            VideoStop();
-            VideoJump();
+            if (isActiveAndEnabled)
+            {
+                VideoStop();
+                VideoJump();
+            }
         }
 
         public void OnRelease()
         {
-            m_IsDragging = false;
-            VideoPlay();
-            VideoJump();
-        }
-
-        void OnSliderValueChange(float sliderValue)
-        {
-            UpdateVideoTimeText();
-        }
-
-        IEnumerator HideSliderAfterSeconds(float duration = 1f)
-        {
-            yield return new WaitForSeconds(duration);
-            m_Slider.gameObject.SetActive(false);
+            if (isActiveAndEnabled)
+            {
+                m_IsDragging = false;
+                VideoPlay();
+                VideoJump();
+            }
         }
 
         public void OnDrag()
         {
-            m_IsDragging = true;
-            m_VideoJumpPending = true;
-        }
-
-        void VideoJump()
-        {
-            m_VideoJumpPending = true;
-            var frame = m_VideoPlayer.frameCount * m_Slider.value;
-            m_LastFrameBeforeScrub = m_VideoPlayer.frame;
-            m_VideoPlayer.frame = (long)frame;
+            m_IsDragging = isActiveAndEnabled;
         }
 
         public void PlayOrPauseVideo()
         {
+            if (!isActiveAndEnabled)
+            {
+                return;
+            }
+
             if (m_VideoPlayer.isPlaying)
             {
                 VideoStop();
@@ -158,37 +144,91 @@ namespace Unity.VRTemplate
             }
         }
 
-        void UpdateVideoTimeText()
+        IEnumerator HideSliderAfterSeconds(float duration = 1f)
         {
-            if (m_VideoPlayer != null && m_VideoTimeText != null)
-            {
-                var currentTimeTimeSpan = TimeSpan.FromSeconds(m_VideoPlayer.time);
-                var totalTimeTimeSpan = TimeSpan.FromSeconds(m_VideoPlayer.length);
-                var currentTimeString = string.Format("{0:D2}:{1:D2}",
-                    currentTimeTimeSpan.Minutes,
-                    currentTimeTimeSpan.Seconds
-                );
+            yield return new WaitForSeconds(duration);
+            m_Slider.gameObject.SetActive(false);
+        }
 
-                var totalTimeString = string.Format("{0:D2}:{1:D2}",
-                    totalTimeTimeSpan.Minutes,
-                    totalTimeTimeSpan.Seconds
-                );
-                m_VideoTimeText.SetText(currentTimeString + " / " + totalTimeString);
+        void VideoJump()
+        {
+            if (m_Slider == null || m_VideoPlayer.length <= 0.0)
+            {
+                return;
             }
+
+            m_JumpTarget = m_Slider.value * m_VideoPlayer.length;
+            m_JumpDeadline = Time.unscaledTime + k_JumpTimeout;
+            m_IsJumping = true;
+            m_VideoPlayer.time = m_JumpTarget;
         }
 
         void VideoStop()
         {
             m_VideoPlayer.Pause();
-            m_ButtonPlayOrPauseIcon.sprite = m_IconPlay;
-            m_ButtonPlayOrPause.SetActive(true);
+            SetPlayButtonVisible(true);
         }
 
         void VideoPlay()
         {
             m_VideoPlayer.Play();
-            m_ButtonPlayOrPauseIcon.sprite = m_IconPause;
-            m_ButtonPlayOrPause.SetActive(false);
+            SetPlayButtonVisible(false);
+        }
+
+        void SetPlayButtonVisible(bool isVisible)
+        {
+            if (m_ButtonPlayOrPause != null)
+            {
+                m_ButtonPlayOrPause.SetActive(isVisible);
+            }
+        }
+
+        void UpdateIcon(bool isPlaying)
+        {
+            if (m_ButtonPlayOrPauseIcon != null)
+            {
+                m_ButtonPlayOrPauseIcon.sprite = isPlaying ? m_IconPause : m_IconPlay;
+            }
+        }
+
+        // Runs every frame: touches the text only when another second is shown, and creates no strings.
+        void UpdateTimeText(int time, int length)
+        {
+            if (m_VideoTimeText == null || !m_VideoTimeText.isActiveAndEnabled || (time == m_ShownTime && length == m_ShownLength))
+            {
+                return;
+            }
+
+            m_ShownTime = time;
+            m_ShownLength = length;
+            bool withHours = length >= 3600 || time >= 3600;
+            int end = AppendTime(0, time, withHours);
+            m_TimeText[end++] = ' ';
+            m_TimeText[end++] = '/';
+            m_TimeText[end++] = ' ';
+            end = AppendTime(end, length, withHours);
+            m_VideoTimeText.SetCharArray(m_TimeText, 0, end);
+        }
+
+        int AppendTime(int end, int seconds, bool withHours)
+        {
+            seconds = Mathf.Clamp(seconds, 0, 100 * 3600 - 1);
+            if (withHours)
+            {
+                end = AppendTwoDigits(end, seconds / 3600);
+                m_TimeText[end++] = ':';
+            }
+
+            end = AppendTwoDigits(end, seconds / 60 % 60);
+            m_TimeText[end++] = ':';
+            return AppendTwoDigits(end, seconds % 60);
+        }
+
+        int AppendTwoDigits(int end, int value)
+        {
+            m_TimeText[end++] = (char)('0' + value / 10);
+            m_TimeText[end++] = (char)('0' + value % 10);
+            return end;
         }
     }
 }

@@ -2,27 +2,87 @@ using System;
 using UnityEngine;
 using System.IO;
 using System.Collections.Generic;
+using AmblyoBye.Core;
 public class StorageHandler
 {
+    private sealed class DataRoots
+    {
+        public string Movies;
+        public string Settings;
+        public string Stats;
+    }
+
+    // Application paths are main-thread only. They are resolved once, before the first scene loads, so that
+    // background code can use the cached strings.
+    private static volatile DataRoots _roots;
+
+    private static bool _isDirectoryTreeReady;
+    private static bool _isDirectoryFailureLogged;
+
+    // Canonical absolute paths without a trailing separator.
+    public static string MoviesRoot => Roots.Movies;
+
+    public static string SettingsRoot => Roots.Settings;
+
+    public static string StatsRoot => Roots.Stats;
+
+    private static DataRoots Roots
+    {
+        get
+        {
+            if (_roots == null)
+            {
+                ResolveRoots();
+            }
+
+            return _roots;
+        }
+    }
+
     public static void InitDirectoryTree()
     {
+        if (_isDirectoryTreeReady)
+        {
+            return;
+        }
+
+        bool isReady = true;
         foreach (TypeSafeDir typeSafeDir in TypeSafeDir.getAllDirs())
         {
             string dirAbsPath = ResolveDataDirectoryPath(typeSafeDir);
-            if (!Directory.Exists(dirAbsPath))
+            try
             {
                 Directory.CreateDirectory(dirAbsPath);
             }
+            catch (Exception ex)
+            {
+                isReady = false;
+                if (!_isDirectoryFailureLogged)
+                {
+                    _isDirectoryFailureLogged = true;
+                    Debug.LogError($"[StorageHandler] Could not create the data directory '{dirAbsPath}': {ex.Message}");
+                }
+            }
         }
+
+        _isDirectoryTreeReady = isReady;
     }
+
     public static List<string> GetFilePathsFromDir(TypeSafeDir dirName)
     {
         List<string> filePathList = new List<string>();
         string dirAbsPath = ResolveDataDirectoryPath(dirName);
-        if (Directory.Exists(dirAbsPath))
+        try
         {
-            string[] allfiles = Directory.GetFiles(dirAbsPath, "*.*", SearchOption.AllDirectories);
-            filePathList.AddRange(allfiles);
+            if (Directory.Exists(dirAbsPath))
+            {
+                string[] allfiles = Directory.GetFiles(dirAbsPath, "*.*", SearchOption.AllDirectories);
+                filePathList.AddRange(allfiles);
+            }
+        }
+        catch (Exception ex)
+        {
+            Debug.LogError($"[StorageHandler] Could not list '{dirAbsPath}': {ex.Message}");
         }
         return filePathList;
     }
@@ -39,17 +99,15 @@ public class StorageHandler
         return fileNamesList;
     }
 
-    // Resolves the absolute path of a data directory (Movies/Settings/Stats) for the current platform.
+    // Returns the canonical absolute path of a data directory (Movies/Settings/Stats) for the current platform.
     public static string ResolveDataDirectoryPath(TypeSafeDir dirName)
     {
-#if UNITY_STANDALONE_WIN
-        // Windows builds keep Movies/Settings next to the .exe, so the install stays
-        // self-contained and portable instead of relying on the OS-managed AppData path.
-        string executableDirectory = Path.GetDirectoryName(Application.dataPath);
-        return Path.Combine(executableDirectory, dirName.ToString());
-#else
-        return Application.persistentDataPath + "/../" + dirName;
-#endif
+        switch (dirName.Value)
+        {
+            case "Movies": return MoviesRoot;
+            case "Settings": return SettingsRoot;
+            default: return StatsRoot;
+        }
     }
 
 
@@ -57,58 +115,89 @@ public class StorageHandler
     public static Tuple<bool, string> ReadFile(TypeSafeDir dirName, string filename)
     {
         InitDirectoryTree();
-        bool isFile = false;
-        string fileContent = "";
         string filePath = Path.Join(ResolveDataDirectoryPath(dirName), filename);
-
-        if (File.Exists(filePath))
-        {
-            try
-            {
-                fileContent = File.ReadAllText(filePath);
-                isFile = true;
-            }
-            catch (Exception ex)
-            {
-                Debug.Log($"An error occurred while reading the file: {ex.Message}");
-            }
-        }
-        return new Tuple<bool, string>(isFile, fileContent);
+        bool isFile = AtomicFile.TryReadAllText(filePath, out string fileContent);
+        return new Tuple<bool, string>(isFile, isFile ? fileContent : "");
     }
 
     public static void WriteFile(TypeSafeDir dirName, string filename, string content)
     {
         InitDirectoryTree();
-        string filePath = Path.Join(ResolveDataDirectoryPath(dirName), filename);
+        AtomicFile.WriteAllText(Path.Join(ResolveDataDirectoryPath(dirName), filename), content);
+    }
+
+    // Deletes the one file with exactly this name, in the directory or below it. A path relative to the directory
+    // ("S01/01.mp4") works too. If several files share the name nothing is deleted: guessing could remove the wrong one.
+    public static bool DeleteFileFromDir(TypeSafeDir dirName, string filename)
+    {
+        if (string.IsNullOrWhiteSpace(filename))
+        {
+            return false;
+        }
+
+        string dirAbsPath = ResolveDataDirectoryPath(dirName);
+        string relativePath = filename.Replace('/', Path.DirectorySeparatorChar);
+        bool hasDirectory = relativePath.IndexOf(Path.DirectorySeparatorChar) >= 0;
+        string match = null;
+
+        foreach (string filepath in GetFilePathsFromDir(dirName))
+        {
+            string candidate = hasDirectory ? filepath.Substring(dirAbsPath.Length + 1) : Path.GetFileName(filepath);
+            if (!string.Equals(candidate, relativePath, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            if (match != null)
+            {
+                Debug.LogError($"[StorageHandler] Nothing was deleted: several files are named '{filename}'.");
+                return false;
+            }
+
+            match = filepath;
+        }
+
+        if (match == null)
+        {
+            return false;
+        }
+
         try
         {
-            File.WriteAllText(filePath, content);
+            File.Delete(match);
+            return true;
         }
         catch (Exception ex)
         {
-            Debug.Log($"An error occurred while writing the file: {ex.Message}");
+            Debug.LogError($"[StorageHandler] Could not delete '{match}': {ex.Message}");
+            return false;
         }
     }
 
-    public static bool DeleteFileFromDir(TypeSafeDir dirName, string filename)
+    // Main thread only.
+    internal static void ResolveRoots()
     {
-        List<string> filePathsList = GetFilePathsFromDir(dirName);
-        foreach (string filepath in filePathsList)
+        _isDirectoryTreeReady = false;
+        _isDirectoryFailureLogged = false;
+        _roots = new DataRoots
         {
-            if (File.Exists(filepath) && filepath.Contains(filename))
-            {
-                try
-                {
-                    File.Delete(filepath);
-                }
-                catch (Exception ex)
-                {
-                    Debug.Log($"An error occurred while deleting the file: {ex.Message}");
-                }
-                return true;
-            }
-        }
-        return false;
+            Movies = ResolveCanonicalPath(TypeSafeDir.Movies),
+            Settings = ResolveCanonicalPath(TypeSafeDir.Settings),
+            Stats = ResolveCanonicalPath(TypeSafeDir.Stats),
+        };
+    }
+
+    private static string ResolveCanonicalPath(TypeSafeDir dirName)
+    {
+#if UNITY_STANDALONE_WIN
+        // Windows builds keep Movies/Settings next to the .exe, so the install stays
+        // self-contained and portable instead of relying on the OS-managed AppData path.
+        string executableDirectory = Path.GetDirectoryName(Application.dataPath);
+        string dirPath = Path.Combine(executableDirectory, dirName.ToString());
+#else
+        string dirPath = Application.persistentDataPath + "/../" + dirName;
+#endif
+        return Path.GetFullPath(dirPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 }
 

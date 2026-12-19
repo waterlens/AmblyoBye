@@ -1,31 +1,49 @@
+using System;
 using System.Collections;
-using UnityEngine;
-using UnityEngine.UI;
-using UnityEngine.Video;
-using TMPro;
 using System.Collections.Generic;
 using System.IO;
-using System;
-using UnityEngine.InputSystem;
-using UnityEngine.XR;
-using UnityEngine.XR.Interaction.Toolkit.UI;
+using System.Text;
+using AmblyoBye.Cinema;
+using AmblyoBye.Core;
+using AmblyoBye.Media;
+using AmblyoBye.Therapy;
+using AmblyoBye.UI;
+using TMPro;
 using Unity.VRTemplate;
+using UnityEngine;
+using UnityEngine.EventSystems;
+using UnityEngine.InputSystem;
+using UnityEngine.UI;
+using UnityEngine.Video;
+using UnityEngine.XR.OpenXR;
 
+/// <summary>
+/// Puts the app together: retires the old interface of the scene, creates the engine modules and the new interface, and drives
+/// everything that runs once per frame.
+/// </summary>
+/// <remarks>
+/// Runs before every other object of the scene. The old interface therefore never wakes up, and the stored treatment is on the
+/// filter before anything is drawn. Modules and views are created, called and closed one by one: a fault in one of them is
+/// logged and never reaches the others, the movie or the filter.
+/// </remarks>
+[DefaultExecutionOrder(-1000)]
 public class DichopticMovieSceneManager : MonoBehaviour
 {
-    private const float DISTANCE_TO_SCREEN_IN_M = 2.0f;
-    private string EMPTY_MOVIE_NAME = "";
+    // Usages instead of names: these match every controller with the XRController layout, e.g. Quest, Pico, Vive, Index, WMR.
+    private const string LeftStickClick = "<XRController>{LeftHand}/{Primary2DAxisClick}";
+    private const string RightStickClick = "<XRController>{RightHand}/{Primary2DAxisClick}";
+    private const string LeftUpperButton = "<XRController>{LeftHand}/{SecondaryButton}";
+    private const string RightUpperButton = "<XRController>{RightHand}/{SecondaryButton}";
 
-    // Generic Input System XR controller bindings (device-agnostic: works with any
-    // OpenXR-mapped controller exposing the XRController layout, e.g. Quest, Pico, Vive, Index, WMR).
-    private const string LEFT_THUMBSTICK_CLICK_BINDING = "<XRController>{LeftHand}/{Primary2DAxisClick}";
-    private const string RIGHT_THUMBSTICK_CLICK_BINDING = "<XRController>{RightHand}/{Primary2DAxisClick}";
+    private const float LibraryWaitSeconds = 1f;
 
-    private static readonly HashSet<string> AllowedMovieExtensions = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".asf", ".avi", ".dv", ".m4v", ".mkv", ".mp4", ".mov", ".mpg", ".mpeg", ".ogv", ".vp8",
-        ".webm", ".wmv"
-    };
+    // The sensor flickers when the headset is pushed up for a moment.
+    private const float PresenceDelaySeconds = 0.8f;
+    private const float LongestFrameSeconds = 0.1f;
+    private const float OutOfSightDegrees = 60f;
+
+    // Quest keeps the app alive for days. After a break of this length somebody starts to watch, not continues.
+    private static readonly TimeSpan NewSessionAfter = TimeSpan.FromMinutes(10.0);
 
     public static DichopticMovieSceneManager Instance;
 
@@ -65,452 +83,828 @@ public class DichopticMovieSceneManager : MonoBehaviour
     [SerializeField]
     public TextMeshProUGUI totalPlayedTimeTextBox;
 
-    private float sessionSecondsWatched = 0f;
-    private float blobTimerDuration = 10;
-    private bool isCameraInit = false;
-    private DichopticMovieSettingsManager settingsManager = null;
-    private TMP_Dropdown renderResolutionDropdown;
-    private Toggle showFrameRateToggle;
-    private Slider luminanceSlider;
-    private TextMeshProUGUI frameRateTextBox;
-    private VideoPlayerRenderTexture videoPlayerRenderTexture;
+    private readonly List<string> _deletingIds = new List<string>();
+    private FrameStep[] _frameSteps = Array.Empty<FrameStep>();
+    private InputAction _panelButton;
+    private InputAction _clearViewButton;
+    private Material _filterInstance;
+    private Renderer _filterRenderer;
+    private VideoPlayerRenderTexture _picture;
+    private DichopticMovieSettingsManager _legacySettings;
 
-    private DailyUsageTracker usageTracker = null;
+    private CinemaHudView _hud;
+    private ToastView _toasts;
+    private ControlCenterUI _controlCenter;
+    private ModalDialogView _dialog;
 
-    // Toggle-settings-UI input actions, built entirely in code so no manual Editor
-    // wiring is required and any XRController-compatible device works out of the box.
-    private InputAction leftThumbstickClickAction;
-    private InputAction rightThumbstickClickAction;
+    private bool _canSensePresence = true;
+    private float _presenceSeconds;
+    private bool _isAway;
+    private bool _continuesOnReturn;
+    private DateTime _awaySinceUtc;
 
-    void Awake()
+    private struct FrameStep
+    {
+        public string Name;
+        public Action Run;
+        public bool IsReported;
+    }
+
+    public AppServices Services { get; } = new AppServices();
+
+    // ---------------------------------------------------------------------------------------------- start
+
+    private void Awake()
     {
         Instance = this;
-        usageTracker = new DailyUsageTracker();
+        _panelButton = CreateButton("Control Center", LeftStickClick, RightStickClick, OnPanelButton);
+        _clearViewButton = CreateButton("Clear View", LeftUpperButton, RightUpperButton, OnClearViewButton);
 
-        leftThumbstickClickAction = new InputAction(name: "ToggleSettingsUI (Left)", type: InputActionType.Button, binding: LEFT_THUMBSTICK_CLICK_BINDING);
-        rightThumbstickClickAction = new InputAction(name: "ToggleSettingsUI (Right)", type: InputActionType.Button, binding: RIGHT_THUMBSTICK_CLICK_BINDING);
+        Attempt("Old interface", HideOldInterface);
+        Attempt("Filter material", PrepareFilter);
+        Attempt("Stored treatment", RestoreTreatment);
+        CreateStores();
+        CreateModules();
+        Attempt("Connections", ConnectModules);
 
-        leftThumbstickClickAction.performed += OnToggleSettingsUIRequested;
-        rightThumbstickClickAction.performed += OnToggleSettingsUIRequested;
-    }
-
-    void OnEnable()
-    {
-        leftThumbstickClickAction.Enable();
-        rightThumbstickClickAction.Enable();
-    }
-
-    void OnDisable()
-    {
-        leftThumbstickClickAction.Disable();
-        rightThumbstickClickAction.Disable();
-    }
-
-    void OnDestroy()
-    {
-        videoPlayer.prepareCompleted -= OnVideoPrepared;
-        leftThumbstickClickAction.performed -= OnToggleSettingsUIRequested;
-        rightThumbstickClickAction.performed -= OnToggleSettingsUIRequested;
-        leftThumbstickClickAction.Dispose();
-        rightThumbstickClickAction.Dispose();
-    }
-
-    private void OnToggleSettingsUIRequested(InputAction.CallbackContext context)
-    {
-        settingsUI.SetActive(!settingsUI.activeSelf);
-    }
-
-    // Start is called once before the first execution of Update after the MonoBehaviour is created
-    IEnumerator Start()
-    {
-        versionTextBox.text = "v" + Application.version;
-        UpdateTimeWatchedText(0);
-        InitializeRenderResolutionUI();
-        InitializeFrameRateUI();
-        InitializeLuminanceUI();
-        RestoreInitialSettingsFromPersistance();
-        yield return BundledMovieInstaller.InstallMissingMovies();
-        PopulateMovieDropdown();
-        StartCoroutine(RunBlobChangeTimer());
-    }
-
-    // Update is called once per frame
-    void Update()
-    {
-        UpdateCamera();
-
-        if (videoPlayer.isPlaying)
+        _frameSteps = new[]
         {
-            usageTracker?.Tick(Time.deltaTime);
-            sessionSecondsWatched += Time.deltaTime;
-            UpdateTimeWatchedText((int)sessionSecondsWatched);
-        }
+            new FrameStep { Name = "Saving", Run = () => PersistenceHub.Tick(Time.unscaledDeltaTime) },
+            new FrameStep { Name = "Movie library", Run = UpdateLibrary },
+            new FrameStep { Name = "Covers", Run = UpdateCovers },
+            new FrameStep { Name = "Viewing time", Run = UpdateViewingTime },
+            new FrameStep { Name = "Headset", Run = UpdatePresence },
+        };
     }
 
-    private void UpdateTimeWatchedText(int seconds)
+    private void OnEnable()
     {
-        TimeSpan t = TimeSpan.FromSeconds(seconds);
-        totalPlayedTimeTextBox.text = $"Watched: {t.Hours}h {t.Minutes:D2} min";
+        _panelButton?.Enable();
+        _clearViewButton?.Enable();
     }
 
-    private void InitializeRenderResolutionUI()
+    private void OnDisable()
     {
-        videoPlayerRenderTexture = videoPlayer.GetComponent<VideoPlayerRenderTexture>();
-        renderResolutionDropdown = FindNamedComponent<TMP_Dropdown>(settingsUI, "Render Resolution Dropdown");
-
-        PopulateRenderResolutionDropdown();
-        renderResolutionDropdown.onValueChanged.AddListener(ChangeRenderResolution);
+        _panelButton?.Disable();
+        _clearViewButton?.Disable();
     }
 
-    private void InitializeFrameRateUI()
+    // One step per frame, so the picture keeps following the head while the interface is built.
+    private IEnumerator Start()
     {
-        showFrameRateToggle = FindNamedComponent<Toggle>(settingsUI, "Show Frame Rate Toggle");
-        showFrameRateToggle.onValueChanged.AddListener(ChangeShowFrameRate);
-        CreateFrameRateTextBox();
-        videoPlayer.prepareCompleted += OnVideoPrepared;
-    }
-
-    private void InitializeLuminanceUI()
-    {
-        luminanceSlider = FindNamedComponent<Slider>(settingsUI, "Luminance Slider");
-        luminanceSlider.onValueChanged.AddListener(ChangeLuminance);
-    }
-
-    private static T FindNamedComponent<T>(GameObject root, string objectName) where T : Component
-    {
-        return Array.Find(root.GetComponentsInChildren<T>(true), component => component.gameObject.name == objectName);
-    }
-
-    private void PopulateRenderResolutionDropdown()
-    {
-        renderResolutionDropdown.ClearOptions();
-        var options = new List<string>(RenderResolutionPresets.All.Length);
-        foreach (RenderResolutionPreset preset in RenderResolutionPresets.All)
+        var durations = new StringBuilder();
+        foreach ((string name, Action run) in GetStartSteps())
         {
-            options.Add(preset.Label);
+            yield return null;
+            double before = Time.realtimeSinceStartupAsDouble;
+            Attempt(name, run);
+            durations.Append(", ").Append(name).Append(' ')
+                .Append(Mathf.RoundToInt((float)(Time.realtimeSinceStartupAsDouble - before) * 1000f)).Append(" ms");
         }
 
-        renderResolutionDropdown.AddOptions(options);
-        renderResolutionDropdown.RefreshShownValue();
-    }
-
-    private void CreateFrameRateTextBox()
-    {
-        frameRateTextBox = Instantiate(versionTextBox, moviePlayerObject.transform, false);
-        frameRateTextBox.gameObject.name = "Frame Rate Text";
-        frameRateTextBox.text = "-- FPS";
-        frameRateTextBox.fontSize = 20f;
-        frameRateTextBox.enableAutoSizing = false;
-        frameRateTextBox.alignment = TextAlignmentOptions.TopRight;
-        frameRateTextBox.raycastTarget = false;
-
-        RectTransform rectTransform = frameRateTextBox.rectTransform;
-        rectTransform.anchorMin = Vector2.one;
-        rectTransform.anchorMax = Vector2.one;
-        rectTransform.pivot = Vector2.one;
-        rectTransform.anchoredPosition = new Vector2(-20f, -20f);
-        rectTransform.sizeDelta = new Vector2(160f, 36f);
-        rectTransform.localScale = Vector3.one;
-        rectTransform.localRotation = Quaternion.identity;
-        rectTransform.SetAsLastSibling();
-        frameRateTextBox.gameObject.SetActive(false);
-    }
-
-    private void RestoreInitialSettingsFromPersistance()
-    {
-        settingsManager = new DichopticMovieSettingsManager(eyeBiasSlider.GetComponent<Slider>().value,
-                                                    blobScaleSlider.GetComponent<Slider>().value,
-                                                    blobGrayColorSlider.GetComponent<Slider>().value,
-                                                    blobTimerSlider.GetComponent<Slider>().value,
-                                                    luminanceValue: luminanceSlider.value);
-        settingsManager.TryRestore();
-        RestoreSettingsPanelFromManager(settingsManager);
-    }
-
-    public void ResetSettingsButtonHandler()
-    {
-        confirmationDialog.Show("Reset settings to their default values?", yes =>
+        // The movies of the last session arrive within a few frames. Waiting for them beats opening on an empty page.
+        float waited = 0f;
+        while (waited < LibraryWaitSeconds && Services.Library != null && !Services.Library.HasLoaded)
         {
-            if (yes)
+            waited += Mathf.Min(Time.unscaledDeltaTime, LongestFrameSeconds);
+            yield return null;
+        }
+
+        Attempt("Control Center", () => Services.OpenControlCenter(ControlCenterTab.Library));
+        TellPanelState();
+        Debug.Log("[AmblyoBye] Ready after " + Time.realtimeSinceStartup.ToString("0.0") + " s" + durations);
+
+        yield return BundledMovieInstaller.InstallMissingMovies(path => Services.Library?.NotifyFileAdded(path));
+    }
+
+    private (string Name, Action Run)[] GetStartSteps()
+    {
+        return new (string, Action)[]
+        {
+            ("Movie library", () => Services.Library?.Initialize()),
+            ("Fonts", () => _ = DynamicFontLoader.Primary),
+            ("Shapes", () => _ = UIAssets.Atlas),
+            ("HUD", CreateHud),
+            ("Toasts", CreateToasts),
+            ("Picture surface", CreatePictureSurface),
+            ("Control Center", CreateControlCenter),
+            ("Dialog", CreateDialog),
+            ("Library page", PrepareLibraryPage),
+        };
+    }
+
+    // The objects stay in the scene, because the prefabs refer to them. What is needed of the old player: the video player with
+    // its sound and texture, the quad, the filter with its collider (the handle for moving the screen) and the root canvas.
+    private void HideOldInterface()
+    {
+        Transform root = moviePlayerObject.transform;
+        Transform player = videoPlayer.transform;
+        Transform content = player;
+        while (content.parent != root)
+        {
+            content = content.parent;
+        }
+
+        foreach (Transform child in root)
+        {
+            if (child != content)
             {
-                ResetSettings();
+                child.gameObject.SetActive(false);
             }
+        }
+
+        foreach (Transform child in content)
+        {
+            if (child != player && !child.TryGetComponent(out Renderer _))
+            {
+                child.gameObject.SetActive(false);
+            }
+        }
+
+        // The background of the screen, and everything on the player that reacts to the pointer or plays by itself.
+        Disable<Image>(moviePlayerObject);
+        Disable<Image>(videoPlayer.gameObject);
+        Disable<Button>(videoPlayer.gameObject);
+        Disable<EventTrigger>(videoPlayer.gameObject);
+        Disable<VideoTimeScrubControl>(videoPlayer.gameObject);
+    }
+
+    // A copy for this run. Writing to the asset itself would change the project in the Editor.
+    private void PrepareFilter()
+    {
+        foreach (Renderer candidate in moviePlayerObject.GetComponentsInChildren<Renderer>(true))
+        {
+            if (candidate.sharedMaterial == dichopticFilterMaterial)
+            {
+                _filterRenderer = candidate;
+                break;
+            }
+        }
+
+        _filterInstance = new Material(dichopticFilterMaterial) { name = dichopticFilterMaterial.name + " (running)" };
+        dichopticFilterMaterial = _filterInstance;
+        if (_filterRenderer != null)
+        {
+            _filterRenderer.sharedMaterial = _filterInstance;
+        }
+    }
+
+    // Goes straight to the filter, so that the treatment does not depend on any other module.
+    private void RestoreTreatment()
+    {
+        TherapyParameters defaults = TherapyParameters.Default;
+        _legacySettings = new DichopticMovieSettingsManager(defaults.EyeBias, defaults.BlobScale, defaults.BlobGrey,
+            defaults.MaskIntervalSec, luminanceValue: defaults.Luminance);
+        _legacySettings.TryRestore();
+        FilterShader.SetTreatment(_filterInstance, new TherapyParameters(_legacySettings.GetEyeBiasValue(), _legacySettings.GetBlobScaleValue(),
+            _legacySettings.GetBlobGreyColorValue(), _legacySettings.GetLuminanceValue(), _legacySettings.GetBlobTimerValue()));
+    }
+
+    private void CreateStores()
+    {
+        // Until the views exist, and for good if one of them cannot be built. Nothing is ever confirmed without a dialog.
+        Services.ShowToast = (message, kind) => { };
+        Services.ShowActionToast = (message, label, action) => { };
+        Services.Confirm = request => { };
+        Services.Prompt = request => { };
+        Services.OpenControlCenter = tab => PlayWithoutChoice();
+        Services.CloseControlCenter = () => { };
+
+        Attempt("Settings", () => Services.Settings = AppSettingsStore.Shared);
+        Attempt("Watch history", () => Services.History = WatchHistoryStore.Shared);
+        Attempt("Favorites", () => Services.Favorites = FavoritesStore.Shared);
+        Attempt("Prescriptions", () => Services.Profiles = TherapyProfileStore.Shared);
+        Attempt("Statistics", () => Services.Usage = DailyUsageTracker.Shared);
+    }
+
+    private void CreateModules()
+    {
+        Attempt("Viewing session", () => Services.Session = new TherapySessionMonitor(Services.Usage, Services.Settings));
+        Attempt("Movie library", () => Services.Library = new MediaLibraryService(StorageHandler.MoviesRoot,
+            Path.Combine(StorageHandler.SettingsRoot, "MovieCatalogCache.json"), Services.History, Services.Favorites));
+        Attempt("Covers", () => Services.Covers = new VideoThumbnailService(Path.Combine(StorageHandler.SettingsRoot, "Thumbnails")));
+
+        Attempt("Therapy", () =>
+        {
+            var therapy = gameObject.AddComponent<DichopticController>();
+            therapy.Initialize(dichopticFilterMaterial, _filterRenderer, _legacySettings, Services.Settings);
+            Services.Therapy = therapy;
+        });
+
+        Attempt("Cinema", () =>
+        {
+            _picture = videoPlayer.GetComponent<VideoPlayerRenderTexture>();
+
+            // Known before it is set up, because without its anchors there would be no interface at all.
+            Services.Cinema = gameObject.AddComponent<CinemaScreenController>();
+            Services.Cinema.Initialize(moviePlayerObject.transform, _picture, Services.Settings, _legacySettings);
+        });
+
+        Attempt("Playback", () =>
+        {
+            var playback = gameObject.AddComponent<MoviePlaybackController>();
+            playback.Initialize(videoPlayer, Services.Library, Services.History, Services.Settings);
+            Services.Playback = playback;
         });
     }
 
-    public void DeleteSelectedMovieButtonHandler()
+    // Before any view exists, so that a faulty view cannot come between the modules.
+    private void ConnectModules()
     {
-        string movieToDelete = movieListDropdown.captionText.text;
-        string deletionConfirmationMessage = $"Are you sure you want to delete {movieToDelete} ?";
-        confirmationDialog.Show(deletionConfirmationMessage, yes =>
+        if (Services.Library != null)
         {
-            if (yes)
-            {
-                DeleteSelectedMovie(movieToDelete);
-            }
-        });
-    }
+            Services.Library.Deleting += OnMovieDeleting;
+            Services.Library.Changed += RemoveCoversOfDeletedMovies;
+            Services.Library.StateChanged += RemoveCoversOfDeletedMovies;
+        }
 
-    private void ResetSettings()
-    {
-        settingsManager = new DichopticMovieSettingsManager(0.5F, 1.0F, 70.0F, 5.0F);
-        settingsManager.StoreSettings();
-        RestoreSettingsPanelFromManager(settingsManager);
-    }
-
-    private void RestoreSettingsPanelFromManager(DichopticMovieSettingsManager settingsManager)
-    {
-        HandleChangeEyeBiasValue(settingsManager.GetEyeBiasValue());
-        HandleChangeBlobScale(settingsManager.GetBlobScaleValue());
-        HandleChangeBlobGreyValue(settingsManager.GetBlobGreyColorValue());
-        HandleChangeLuminance(settingsManager.GetLuminanceValue());
-        HandleChangeBlobTimerValue(settingsManager.GetBlobTimerValue());
-        HandleChangeRenderResolution(settingsManager.GetRenderTextureWidth(), settingsManager.GetRenderTextureHeight());
-        HandleChangeShowFrameRate(settingsManager.GetShowFrameRate());
-    }
-
-    private void PopulateMovieDropdown()
-    {
-        StorageHandler.InitDirectoryTree();
-        List<string> availableMovies = StorageHandler.GetFileNamesFromDir(TypeSafeDir.Movies);
-        // Order by name ignoring the case
-        availableMovies.Sort(StringComparer.OrdinalIgnoreCase);
-
-        movieListDropdown.ClearOptions();
-        movieListDropdown.AddOptions(new List<string> { EMPTY_MOVIE_NAME });
-        foreach (string movieFileName in availableMovies)
+        if (Services.Playback != null)
         {
-            if (AllowedMovieExtensions.Contains(Path.GetExtension(movieFileName)))
-            {
-                movieListDropdown.AddOptions(new List<string> { movieFileName });
-            }
+            Services.Playback.StateChanged += OnPlaybackStateChanged;
+            Services.Playback.CurrentChanged += OnCurrentMovieChanged;
+        }
+
+        if (_picture != null)
+        {
+            _picture.MovieTextureChanged += ShowMovieInPreviews;
         }
     }
 
-    public void ChangeEyeBiasValue()
+    private void CreateHud()
     {
-        float eyeBiasValue = eyeBiasSlider.GetComponent<Slider>().value;
-        settingsManager?.SetEyeBiasValue(eyeBiasValue);
-        HandleChangeEyeBiasValue(eyeBiasValue);
+        Transform anchor = Services.Cinema.HudAnchor;
+        _hud = CreateView(anchor, () => CinemaHudView.Create(anchor, Services));
+
+        // The Control Center opens in a moment; the HUD would only flash up.
+        _hud.SetPanelOpen(true);
     }
 
-    public void ChangeBlobScale()
+    private void CreateToasts()
     {
-        float blobScaleValue = blobScaleSlider.GetComponent<Slider>().value;
-        settingsManager?.SetBlobScaleValue(blobScaleValue);
-        HandleChangeBlobScale(blobScaleValue);
+        Transform anchor = Services.Cinema.HudAnchor;
+        _toasts = CreateView(anchor, () => ToastView.Create(anchor, Services.Cinema.PanelAnchor, Services));
+        _toasts.SetPanelOpen(true);
     }
 
-    public void ChangeBlobGreyValue()
+    private void CreatePictureSurface()
     {
-        float greyColorValue = blobGrayColorSlider.GetComponent<Slider>().value;
-        settingsManager?.SetBlobGreyColorValue(greyColorValue);
-        HandleChangeBlobGreyValue(greyColorValue);
+        var picture = (RectTransform)videoPlayer.transform;
+        CreateView(picture, () => ScreenPointerSurface.Create(picture, Services, _hud));
     }
 
-    private void ChangeLuminance(float luminance)
+    private void CreateControlCenter()
     {
-        settingsManager?.SetLuminanceValue(luminance);
-        HandleChangeLuminance(luminance);
+        Transform anchor = Services.Cinema.PanelAnchor;
+        _controlCenter = CreateView(anchor, () => ControlCenterUI.Create(anchor, Services));
+        _controlCenter.OpenChanged += OnPanelOpenChanged;
     }
 
-    public void ChangeBlobTimerValue()
+    private void CreateDialog()
     {
-        float blobTimerValue = blobTimerSlider.GetComponent<Slider>().value;
-        settingsManager?.SetBlobTimerValue(blobTimerValue);
-        HandleChangeBlobTimerValue(blobTimerValue);
+        Transform anchor = Services.Cinema.PanelAnchor;
+        _dialog = CreateView(anchor, () => ModalDialogView.Create(anchor, Services, _controlCenter));
     }
 
-    public void ChangeRenderResolution(int presetIndex)
+    private void PrepareLibraryPage()
     {
-        if (presetIndex < 0 || presetIndex >= RenderResolutionPresets.All.Length)
+        if (_controlCenter != null)
+        {
+            _controlCenter.Prepare(ControlCenterTab.Library);
+        }
+    }
+
+    // What is left of a view that failed halfway would block clicks and fail again in every frame.
+    private static T CreateView<T>(Transform parent, Func<T> create)
+    {
+        int existing = parent.childCount;
+        try
+        {
+            return create();
+        }
+        catch
+        {
+            for (int i = parent.childCount - 1; i >= existing; i--)
+            {
+                GameObject remains = parent.GetChild(i).gameObject;
+                remains.SetActive(false);
+                Destroy(remains);
+            }
+
+            throw;
+        }
+    }
+
+    // Stands in for the Control Center if that cannot be built: the movie to continue with, else the first one. The HUD leads
+    // to the next ones.
+    private void PlayWithoutChoice()
+    {
+        if (Services.Library == null || Services.Playback == null)
         {
             return;
         }
 
-        RenderResolutionPreset preset = RenderResolutionPresets.All[presetIndex];
-        settingsManager?.SetRenderTextureResolution(preset.Width, preset.Height);
-        HandleChangeRenderResolution(preset.Width, preset.Height);
-    }
-
-    public void ChangeShowFrameRate(bool showFrameRate)
-    {
-        settingsManager?.SetShowFrameRate(showFrameRate);
-        HandleChangeShowFrameRate(showFrameRate);
-    }
-
-    private void HandleChangeEyeBiasValue(float eyeBiasValue)
-    {
-        eyeBiasSlider.GetComponentInChildren<TextMeshProUGUI>().text = eyeBiasValue.ToString("0.00");
-        eyeBiasSlider.GetComponent<Slider>().value = eyeBiasValue;
-        dichopticFilterMaterial.SetFloat("_BlobClipping", eyeBiasValue);
-    }
-
-
-    private void HandleChangeBlobScale(float blobScaleValue)
-    {
-        blobScaleSlider.GetComponentInChildren<TextMeshProUGUI>().text = blobScaleValue.ToString("0.00");
-        blobScaleSlider.GetComponent<Slider>().value = blobScaleValue;
-        dichopticFilterMaterial.SetFloat("_BlobScale", blobScaleValue);
-    }
-
-    private void HandleChangeBlobGreyValue(float greyColorValue)
-    {
-        blobGrayColorSlider.GetComponent<Slider>().value = greyColorValue;
-        blobGrayColorSlider.GetComponentInChildren<TextMeshProUGUI>().text = greyColorValue.ToString("0");
-        dichopticFilterMaterial.SetColor("_BlobColor", new Color(greyColorValue / 255, greyColorValue / 255, greyColorValue / 255, 0));
-    }
-
-    private void HandleChangeLuminance(float luminance)
-    {
-        luminanceSlider.SetValueWithoutNotify(luminance);
-        luminanceSlider.GetComponentInChildren<TextMeshProUGUI>().text = luminance.ToString("0.00");
-        dichopticFilterMaterial.SetFloat("_Luminance", luminance);
-    }
-
-    private void HandleChangeBlobTimerValue(float blobTimerValue)
-    {
-        blobTimerSlider.GetComponent<Slider>().value = blobTimerValue;
-        blobTimerDuration = blobTimerValue;
-        blobTimerSlider.GetComponentInChildren<TextMeshProUGUI>().text = blobTimerValue.ToString("0.0");
-    }
-
-    private void HandleChangeRenderResolution(int width, int height)
-    {
-        int presetIndex = RenderResolutionPresets.FindIndex(width, height);
-        videoPlayerRenderTexture.SetResolution(width, height);
-        renderResolutionDropdown.SetValueWithoutNotify(presetIndex);
-        renderResolutionDropdown.RefreshShownValue();
-    }
-
-    private void HandleChangeShowFrameRate(bool showFrameRate)
-    {
-        showFrameRateToggle.SetIsOnWithoutNotify(showFrameRate);
-        frameRateTextBox.gameObject.SetActive(showFrameRate);
-        if (showFrameRate && videoPlayer.isPrepared)
+        if (Services.Library.TryGetContinueWatching(out ContinueWatchingInfo info))
         {
-            UpdateFrameRateText(videoPlayer);
+            Services.Playback.PlayMovie(info.Movie);
+            return;
+        }
+
+        var movies = new List<MovieEntry>();
+        Services.Library.Query(default(MovieQuery), movies);
+        if (movies.Count > 0)
+        {
+            Services.Playback.PlayMovie(movies[0]);
         }
     }
 
-    private void OnVideoPrepared(VideoPlayer preparedVideoPlayer)
+    private void OnDestroy()
     {
-        if (frameRateTextBox.gameObject.activeSelf)
+        _panelButton?.Dispose();
+        _clearViewButton?.Dispose();
+        if (_picture != null)
         {
-            UpdateFrameRateText(preparedVideoPlayer);
+            _picture.MovieTextureChanged -= ShowMovieInPreviews;
+        }
+
+        Attempt("Movie library", () => Services.Library?.Dispose());
+        Attempt("Covers", () => Services.Covers?.Dispose());
+        Destroy(_filterInstance);
+        if (Instance == this)
+        {
+            Instance = null;
         }
     }
 
-    private void UpdateFrameRateText(VideoPlayer preparedVideoPlayer)
-    {
-        frameRateTextBox.text = preparedVideoPlayer.frameRate > 0
-            ? $"{preparedVideoPlayer.frameRate:0.##} FPS"
-            : "-- FPS";
-    }
+    // ---------------------------------------------------------------------------------------------- every frame
 
-    public void LoadMovieButtonHandle()
+    private void Update()
     {
-        string selectedFilename = movieListDropdown.captionText.text;
-        if (selectedFilename != EMPTY_MOVIE_NAME)
+        for (int i = 0; i < _frameSteps.Length; i++)
         {
-            List<string> availableMovies = StorageHandler.GetFilePathsFromDir(TypeSafeDir.Movies);
-            foreach (string filepath in availableMovies)
+            ref FrameStep step = ref _frameSteps[i];
+            try
             {
-                if (filepath.Contains(selectedFilename))
+                step.Run();
+            }
+            catch (Exception exception)
+            {
+                // Only the first time: the same fault in every frame would bury everything else in the log.
+                if (!step.IsReported)
                 {
-                    videoPlayer.source = VideoSource.Url;
-                    // Send audio directly to Quest audio hw
-                    videoPlayer.audioOutputMode = VideoAudioOutputMode.Direct;
-                    // At least 1 audio track controlled
-                    videoPlayer.controlledAudioTrackCount = 1;
-                    videoPlayer.GetComponent<AudioSource>().volume = 1.0f;
-                    videoPlayer.url = filepath;
-                    videoPlayer.Play();
-                    settingsUI.SetActive(false);
-                    break;
+                    step.IsReported = true;
+                    LogFailure(step.Name, exception);
                 }
             }
         }
     }
 
-    private void DeleteSelectedMovie(string movieSelectedFilename)
+    private void UpdateLibrary()
     {
-        if (movieSelectedFilename != EMPTY_MOVIE_NAME)
+        Services.Library?.Update();
+    }
+
+    private void UpdateCovers()
+    {
+        if (Services.Covers != null)
         {
-            StorageHandler.DeleteFileFromDir(TypeSafeDir.Movies, movieSelectedFilename);
-            PopulateMovieDropdown();
+            Services.Covers.IsMoviePlaying = Services.Playback != null && Services.Playback.IsPlaying;
+            Services.Covers.Update();
         }
     }
 
-    IEnumerator RunBlobChangeTimer()
+    private void UpdateViewingTime()
     {
-        System.Random random = new System.Random();
-        while (true)
+        bool isTreated = Services.Playback != null && Services.Playback.IsPlaying
+            && (Services.Therapy == null || !Services.Therapy.IsClearViewActive);
+        if (Services.Therapy != null)
         {
-            yield return new WaitForSeconds(blobTimerDuration);
+            Services.Therapy.SetViewingActive(isTreated);
+        }
 
-            float f1 = (float)(32748 * 2.0 * (random.NextDouble() - 0.5));
-            float f2 = (float)(32748 * 2.0 * (random.NextDouble() - 0.5));
-            dichopticFilterMaterial.SetVector("_BlobOffset", new Vector2(f1, f2));
+        Services.Session?.Tick(Time.deltaTime, isTreated);
+    }
+
+    // ---------------------------------------------------------------------------------------------- connections
+
+    private void OnPlaybackStateChanged(PlaybackState state)
+    {
+        ShowMovieInPreviews();
+    }
+
+    private void OnCurrentMovieChanged(MovieEntry movie)
+    {
+        ShowMovieInPreviews();
+    }
+
+    private void ShowMovieInPreviews()
+    {
+        if (Services.Therapy == null || _picture == null)
+        {
+            return;
+        }
+
+        bool hasMovie = Services.Playback != null && Services.Playback.Current != null && Services.Playback.State != PlaybackState.Error;
+        Services.Therapy.SetMovieTexture(hasMovie ? _picture.MovieTexture : null);
+    }
+
+    private void OnMovieDeleting(MovieEntry movie)
+    {
+        _deletingIds.Add(movie.Id);
+    }
+
+    // A file that could not be deleted is still in the library and keeps its cover.
+    private void RemoveCoversOfDeletedMovies()
+    {
+        if (_deletingIds.Count == 0)
+        {
+            return;
+        }
+
+        List<string> deletedIds = _deletingIds.FindAll(id => !Services.Library.TryGet(id, out _));
+        if (Services.Library.IsDeleting)
+        {
+            _deletingIds.RemoveAll(deletedIds.Contains);
+        }
+        else
+        {
+            _deletingIds.Clear();
+        }
+
+        if (deletedIds.Count > 0)
+        {
+            Services.Covers?.Remove(deletedIds);
         }
     }
 
-    private XRInputSubsystem GetXRSubsystem()
+    private void OnPanelOpenChanged(bool isOpen)
     {
-        var list = new List<XRInputSubsystem>();
-        SubsystemManager.GetSubsystems(list);
-        return (list.Count > 0) ? list[0] : null;
-    }
-
-    void OnTrackingOriginUpdated(XRInputSubsystem _)
-    {
-        isCameraInit = false;
-    }
-
-    private void UpdateCamera()
-    {
-        // Only on Init request
-        if (!isCameraInit)
+        // Neither an abandoned question nor one that belongs to the movie stays in front of the new situation.
+        if (_dialog != null)
         {
-            // Wait for XR system to init(Camera.main is null until then)
-            if (!Camera.main)
-            {
-                return;
-            }
-
-            // forward direction without head tilt
-            Vector3 forwardFlat = Vector3.ProjectOnPlane(Camera.main.transform.forward, Vector3.up).normalized;
-            if (forwardFlat.sqrMagnitude < 0.001f)
-            {
-                forwardFlat = Camera.main.transform.forward;
-            }
-
-            // move the screen in front of the user
-            Vector3 p2 = Camera.main.transform.position + forwardFlat * DISTANCE_TO_SCREEN_IN_M;
-            p2.y = Camera.main.transform.position.y;
-            moviePlayerObject.transform.position = p2;
-
-            // after xr init -> register origin updated delegate
-            XRInputSubsystem xr = GetXRSubsystem();
-            if (xr != null)
-            {
-                xr.trackingOriginUpdated -= OnTrackingOriginUpdated;
-                xr.trackingOriginUpdated += OnTrackingOriginUpdated;
-                isCameraInit = true;
-            }
+            Attempt("Dialog", _dialog.Cancel);
         }
 
-        // every Update
-        if (Camera.main)
+        TellPanelState();
+    }
+
+    private void TellPanelState()
+    {
+        bool isOpen = _controlCenter != null && _controlCenter.IsOpen;
+        if (_hud != null)
         {
-            // rotation - lazy follow behaviour
-            Vector3 lookDir = moviePlayerObject.transform.position - Camera.main.transform.position;
-            lookDir.y = 0f;
-            if (lookDir.sqrMagnitude > 0.001f)
-            {
-                moviePlayerObject.transform.rotation = Quaternion.LookRotation(lookDir, Vector3.up);
-            }
+            Attempt("HUD", () => _hud.SetPanelOpen(isOpen));
         }
 
+        if (_toasts != null)
+        {
+            Attempt("Toasts", () => _toasts.SetPanelOpen(isOpen));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------- controller buttons
+
+    private static InputAction CreateButton(string name, string leftBinding, string rightBinding, Action onPressed)
+    {
+        var action = new InputAction(name, InputActionType.Button);
+        action.AddBinding(leftBinding);
+        action.AddBinding(rightBinding);
+        action.performed += _ =>
+        {
+            if (!IsTyping())
+            {
+                Attempt(name, onPressed);
+            }
+        };
+        return action;
+    }
+
+    private static bool IsTyping()
+    {
+        GameObject selected = EventSystem.current != null ? EventSystem.current.currentSelectedGameObject : null;
+        return selected != null && selected.TryGetComponent(out TMP_InputField field) && field.isFocused;
+    }
+
+    private void OnPanelButton()
+    {
+        if (_controlCenter != null)
+        {
+            _controlCenter.Toggle();
+        }
+    }
+
+    private void OnClearViewButton()
+    {
+        if (_dialog != null && _dialog.IsOpen)
+        {
+            _dialog.Cancel();
+        }
+        else if (Services.Therapy != null)
+        {
+            Services.Therapy.ToggleTimedClearView();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------- life cycle
+
+    private void OnApplicationPause(bool isPaused)
+    {
+        if (isPaused)
+        {
+            Attempt("Break", OnViewerLeft);
+            SaveNow();
+        }
+    }
+
+    private void OnApplicationFocus(bool hasFocus)
+    {
+        if (!hasFocus)
+        {
+            SaveNow();
+        }
+    }
+
+    private void OnApplicationQuit()
+    {
+        SaveNow();
+    }
+
+    private void SaveNow()
+    {
+        Attempt("Watch position", () =>
+        {
+            if (Services.Playback != null)
+            {
+                Services.Playback.ReportPositionNow();
+            }
+        });
+        Attempt("Saving", PersistenceHub.FlushAll);
+    }
+
+    // The app keeps running for some seconds after the headset was taken off, and nobody should miss them.
+    private void UpdatePresence()
+    {
+        bool isPresent = IsUserPresent();
+        if (isPresent != _isAway)
+        {
+            _presenceSeconds = 0f;
+            return;
+        }
+
+        _presenceSeconds += Mathf.Min(Time.unscaledDeltaTime, LongestFrameSeconds);
+        if (_presenceSeconds < PresenceDelaySeconds)
+        {
+            return;
+        }
+
+        _presenceSeconds = 0f;
+        if (isPresent)
+        {
+            OnViewerReturned();
+        }
+        else
+        {
+            OnViewerLeft();
+            SaveNow();
+        }
+    }
+
+    // Headsets without the sensor always report true. Then only a pause of the app counts as a break.
+    private bool IsUserPresent()
+    {
+        if (!_canSensePresence)
+        {
+            return true;
+        }
+
+        try
+        {
+            return OpenXRUtility.IsUserPresent;
+        }
+        catch (Exception exception) when (exception is DllNotFoundException || exception is EntryPointNotFoundException)
+        {
+            _canSensePresence = false;
+            return true;
+        }
+    }
+
+    private void OnViewerLeft()
+    {
+        if (_isAway)
+        {
+            return;
+        }
+
+        _isAway = true;
+        _awaySinceUtc = DateTime.UtcNow;
+        MoviePlaybackController playback = Services.Playback;
+        if (playback == null)
+        {
+            return;
+        }
+
+        // Asked before the pause, which also takes back the wish to play a movie that is still being opened.
+        _continuesOnReturn = playback.IsRunning;
+
+        // In every case: no movie plays for nobody. This also ends the countdown to the next one.
+        playback.Pause();
+    }
+
+    private void OnViewerReturned()
+    {
+        _isAway = false;
+        bool continues = _continuesOnReturn;
+        _continuesOnReturn = false;
+        if (DateTime.UtcNow - _awaySinceUtc >= NewSessionAfter)
+        {
+            BeginSession();
+        }
+        else if (continues && Services.Playback.State != PlaybackState.Error)
+        {
+            Services.Playback.Play();
+        }
+    }
+
+    // Somebody sits down to watch again, maybe on another day and in another place: the movie waits where it can be seen, the
+    // filter is on, and the gentle start runs like after a start of the app.
+    private void BeginSession()
+    {
+        Attempt("Screen position", BringScreenIntoView);
+        if (Services.Therapy != null)
+        {
+            Services.Therapy.StopClearView();
+        }
+
+        // Switching the option off and on is the way to run the warm-up again. The stored value stays the same.
+        AppSettingsStore settings = Services.Settings;
+        if (settings != null && settings.WarmUpMinutes > 0)
+        {
+            int minutes = settings.WarmUpMinutes;
+            settings.WarmUpMinutes = 0;
+            settings.WarmUpMinutes = minutes;
+        }
+
+        if (_controlCenter != null)
+        {
+            _controlCenter.Refresh();
+        }
+    }
+
+    // A screen that can be seen stays where the viewer has put it.
+    private void BringScreenIntoView()
+    {
+        Camera head = Camera.main;
+        if (Services.Cinema == null || head == null)
+        {
+            return;
+        }
+
+        Vector3 toScreen = moviePlayerObject.transform.position - head.transform.position;
+        if (Vector3.Angle(head.transform.forward, toScreen) > OutOfSightDegrees)
+        {
+            Services.Cinema.Recenter();
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------- handlers of the old interface
+
+    // The prefabs still call these by name. Nothing on the screen leads to them any more.
+
+    public void ResetSettingsButtonHandler()
+    {
+        Services.Confirm(new ConfirmRequest
+        {
+            Title = new LocText("恢复默认参数？", "Restore the default values?"),
+            Message = I18n.T("五项训练参数会回到默认值。", "All five training parameters return to their default values."),
+            ConfirmLabel = new LocText("恢复默认", "Restore"),
+            OnConfirm = () => Services.Therapy.ResetToDefaults(),
+        });
+    }
+
+    public void DeleteSelectedMovieButtonHandler()
+    {
+        if (!TryGetMovieOfOldList(out MovieEntry movie))
+        {
+            return;
+        }
+
+        Services.Confirm(new ConfirmRequest
+        {
+            Title = new LocText("删除这个视频？", "Delete this video?"),
+            Message = movie.FileName + "\n" + I18n.T("文件会从头显中永久删除。", "The file will be deleted from the headset for good."),
+            ConfirmLabel = new LocText("删除", "Delete"),
+            IsDanger = true,
+            OnConfirm = () => Services.Library.DeleteMovies(new[] { movie.Id }),
+        });
+    }
+
+    public void ChangeEyeBiasValue()
+    {
+        if (TryReadOldSlider(eyeBiasSlider, out float value))
+        {
+            Services.Therapy.SetEyeBias(value);
+        }
+    }
+
+    public void ChangeBlobScale()
+    {
+        if (TryReadOldSlider(blobScaleSlider, out float value))
+        {
+            Services.Therapy.SetBlobScale(value);
+        }
+    }
+
+    public void ChangeBlobGreyValue()
+    {
+        if (TryReadOldSlider(blobGrayColorSlider, out float value))
+        {
+            Services.Therapy.SetBlobGrey(value);
+        }
+    }
+
+    public void ChangeBlobTimerValue()
+    {
+        if (TryReadOldSlider(blobTimerSlider, out float value))
+        {
+            Services.Therapy.SetMaskInterval(value);
+        }
+    }
+
+    public void ChangeRenderResolution(int presetIndex)
+    {
+        if (Services.Cinema != null)
+        {
+            Services.Cinema.SetRenderResolutionPreset(presetIndex);
+        }
+    }
+
+    public void ChangeShowFrameRate(bool showFrameRate)
+    {
+        if (Services.Cinema != null)
+        {
+            Services.Cinema.SetShowVideoInfo(showFrameRate);
+        }
+    }
+
+    public void LoadMovieButtonHandle()
+    {
+        if (Services.Playback != null && TryGetMovieOfOldList(out MovieEntry movie))
+        {
+            Services.Playback.PlayMovie(movie);
+            Services.CloseControlCenter();
+        }
+    }
+
+    private bool TryReadOldSlider(GameObject holder, out float value)
+    {
+        value = 0f;
+        if (Services.Therapy == null || holder == null || !holder.TryGetComponent(out Slider slider))
+        {
+            return false;
+        }
+
+        value = slider.value;
+        return true;
+    }
+
+    private bool TryGetMovieOfOldList(out MovieEntry movie)
+    {
+        movie = null;
+        string fileName = movieListDropdown != null && movieListDropdown.captionText != null ? movieListDropdown.captionText.text : null;
+        if (string.IsNullOrEmpty(fileName) || Services.Library == null)
+        {
+            return false;
+        }
+
+        var movies = new List<MovieEntry>();
+        Services.Library.Query(default(MovieQuery), movies);
+        movie = movies.Find(entry => entry.FileName == fileName);
+        return movie != null;
+    }
+
+    // ---------------------------------------------------------------------------------------------- helpers
+
+    private static void Disable<T>(GameObject target) where T : Behaviour
+    {
+        if (target.TryGetComponent(out T component))
+        {
+            component.enabled = false;
+        }
+    }
+
+    private static void Attempt(string name, Action action)
+    {
+        try
+        {
+            action();
+        }
+        catch (Exception exception)
+        {
+            LogFailure(name, exception);
+        }
+    }
+
+    private static void LogFailure(string name, Exception exception)
+    {
+        Debug.LogError("[AmblyoBye] " + name + " failed: " + exception);
     }
 }

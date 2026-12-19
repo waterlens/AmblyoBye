@@ -1,5 +1,7 @@
 using System;
+using System.IO;
 using System.Xml.Serialization;
+using AmblyoBye.Core;
 
 public class DichopticMovieSettingsManager
 {
@@ -23,6 +25,9 @@ public class DichopticMovieSettingsManager
     }
 
     private const string SETTINGS_FILENAME = "DichopticMovieSettings.cfg";
+    private const float SAVE_QUIET_SECONDS = 0.4f;
+
+    private readonly DebouncedSaver _saver;
 
     private DichopticMovieSettingsStruct _dichopticMovieSettings;
 
@@ -45,23 +50,38 @@ public class DichopticMovieSettingsManager
         };
 
         NormalizeRenderTextureResolution();
+
+        _saver = new DebouncedSaver(SettingsHandler.GetSettingsPath(SETTINGS_FILENAME),
+            () => SettingsHandler.Serialize(_dichopticMovieSettings), SAVE_QUIET_SECONDS);
     }
 
     public void TryRestore()
     {
-        if (!RestoreSettings())
+        // Only a first start stores the defaults. A file that exists but cannot be read is left alone.
+        if (!RestoreSettings() && !File.Exists(SettingsHandler.GetSettingsPath(SETTINGS_FILENAME)))
         {
             StoreSettings();
         }
     }
 
+    // Writes immediately, changed or not.
     public void StoreSettings()
     {
-        SettingsHandler.StoreSettings(SETTINGS_FILENAME, _dichopticMovieSettings);
+        _saver.MarkDirty();
+        _saver.FlushNow();
+    }
+
+    // Writes pending changes immediately. The setters save by themselves once the values have settled.
+    public void FlushNow()
+    {
+        _saver.FlushNow();
     }
 
     public bool RestoreSettings()
     {
+        // The file must not be read while a newer state is still waiting to be written.
+        _saver.FlushNow();
+
         DichopticMovieSettingsStruct tempStruct = new();
         if (!SettingsHandler.RestoreSettings(SETTINGS_FILENAME, ref tempStruct))
         {
@@ -73,55 +93,66 @@ public class DichopticMovieSettingsManager
         settingsChanged |= NormalizeLuminanceSetting();
         if (settingsChanged)
         {
-            StoreSettings();
+            _saver.MarkDirty();
         }
 
         return true;
     }
 
+    // The parameters as they are on disk, without loading or saving anything; null when there is no usable file.
+    // Returns false when that cannot be told, because the file is there but the system refuses to read it.
+    internal static bool TryReadStoredParameters(out TherapyParameters? parameters)
+    {
+        parameters = null;
+        if (AtomicFile.Read(SettingsHandler.GetSettingsPath(SETTINGS_FILENAME), out _) == AtomicFile.ReadResult.Failed)
+        {
+            return false;
+        }
+
+        DichopticMovieSettingsStruct stored = new();
+        if (SettingsHandler.RestoreSettings(SETTINGS_FILENAME, ref stored))
+        {
+            parameters = new TherapyParameters(stored.EyeBiasValue, stored.BlobScaleValue, stored.BlobGreyColorValue,
+                stored.LuminanceValueSpecified ? stored.LuminanceValue : DefaultLuminance, stored.BlobTimerValue);
+        }
+
+        return true;
+    }
 
     public void SetEyeBiasValue(float value)
     {
-        _dichopticMovieSettings.EyeBiasValue = value;
-        StoreSettings();
+        SetValue(ref _dichopticMovieSettings.EyeBiasValue, value);
     }
 
     public void SetBlobScaleValue(float value)
     {
-        _dichopticMovieSettings.BlobScaleValue = value;
-        StoreSettings();
+        SetValue(ref _dichopticMovieSettings.BlobScaleValue, value);
     }
 
     public void SetBlobGreyColorValue(float value)
     {
-        _dichopticMovieSettings.BlobGreyColorValue = value;
-        StoreSettings();
+        SetValue(ref _dichopticMovieSettings.BlobGreyColorValue, value);
     }
 
     public void SetLuminanceValue(float value)
     {
-        _dichopticMovieSettings.LuminanceValue = value;
-        _dichopticMovieSettings.LuminanceValueSpecified = true;
-        StoreSettings();
+        SetValue(ref _dichopticMovieSettings.LuminanceValue, value);
     }
 
     public void SetBlobTimerValue(float value)
     {
-        _dichopticMovieSettings.BlobTimerValue = value;
-        StoreSettings();
+        SetValue(ref _dichopticMovieSettings.BlobTimerValue, value);
     }
 
     public void SetRenderTextureResolution(int width, int height)
     {
-        _dichopticMovieSettings.RenderTextureWidth = width;
-        _dichopticMovieSettings.RenderTextureHeight = height;
-        StoreSettings();
+        SetValue(ref _dichopticMovieSettings.RenderTextureWidth, width);
+        SetValue(ref _dichopticMovieSettings.RenderTextureHeight, height);
     }
 
     public void SetShowFrameRate(bool value)
     {
-        _dichopticMovieSettings.ShowFrameRate = value;
-        StoreSettings();
+        SetValue(ref _dichopticMovieSettings.ShowFrameRate, value);
     }
 
     public float GetEyeBiasValue()
@@ -162,6 +193,16 @@ public class DichopticMovieSettingsManager
     public bool GetShowFrameRate()
     {
         return _dichopticMovieSettings.ShowFrameRate;
+    }
+
+    // An unchanged value is not a change: showing the stored settings in the UI must never rewrite the file.
+    private void SetValue<T>(ref T field, T value) where T : struct, IEquatable<T>
+    {
+        if (!field.Equals(value))
+        {
+            field = value;
+            _saver.MarkDirty();
+        }
     }
 
     private bool NormalizeRenderTextureResolution()
