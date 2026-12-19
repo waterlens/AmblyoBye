@@ -39,6 +39,7 @@ namespace AmblyoBye.Cinema
         private readonly PlacementSchedule _schedule = new PlacementSchedule();
         private readonly FollowUp _followUp = new FollowUp();
         private readonly HeadTracker _head = new HeadTracker();
+        private readonly StowedScreen _stowed = new StowedScreen();
 
         private Transform _screenRoot;
         private VideoPlayerRenderTexture _picture;
@@ -249,6 +250,22 @@ namespace AmblyoBye.Cinema
             {
                 _layout.PlacePanel(head.Position);
                 WritePanel();
+            }
+        }
+
+        /// <summary>
+        /// Takes the screen out of sight and out of reach, or brings it back where it was. The movie keeps its place and its
+        /// sound; whoever calls this pauses it.
+        /// </summary>
+        public void SetStowed(bool isStowed)
+        {
+            if (isStowed)
+            {
+                _stowed.Stow(_screenRoot);
+            }
+            else
+            {
+                _stowed.Restore();
             }
         }
 

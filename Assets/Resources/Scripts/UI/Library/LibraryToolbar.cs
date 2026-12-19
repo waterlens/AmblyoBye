@@ -34,7 +34,7 @@ namespace AmblyoBye.UI
         {
             _onStatus = onStatus;
             _root = UIBuilder.CreateRect(page, "Toolbar", Left, 0f, Width, Height);
-            _search = UIBuilder.CreateTextField(_root, "Search", 0f, 0f, 232f, Height, new LocText("片名或首字母", "Title or initials"), onSearch,
+            _search = UIBuilder.CreateTextField(_root, "Search", 0f, 0f, 232f, Height, new LocText("片名或首字母", "Search"), onSearch,
                 _ => onSubmit(), UIIcon.Search, 80);
             _search.FocusChanged += isFocused =>
             {

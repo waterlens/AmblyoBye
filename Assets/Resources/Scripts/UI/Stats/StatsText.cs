@@ -41,12 +41,22 @@ namespace AmblyoBye.UI
             // Beside three digits of hours the minutes say nothing, and the card has no room for them.
             return minutes == 0 || hours >= 100
                 ? GetLargeNumber(hours, new LocText("小时", "h"))
-                : new LocText($"{WithUnit(hours, "小时")} {WithUnit(minutes, "分钟")}", $"{WithUnit(hours, "h")} {WithUnit(minutes, "min")}");
+                : new LocText($"{WithUnit(hours.ToString(), "小时")} {WithUnit(minutes.ToString(), "分钟")}", $"{WithUnit(hours.ToString(), "h")} {WithUnit(minutes.ToString(), "min")}");
         }
 
         public static LocText GetLargeNumber(int number, LocText unit)
         {
-            return new LocText(WithUnit(number, unit.Zh), WithUnit(number, unit.En));
+            return GetLargeText(number.ToString(), unit);
+        }
+
+        public static LocText GetLargeText(string value, LocText unit)
+        {
+            return new LocText(WithUnit(value, unit.Zh), WithUnit(value, unit.En));
+        }
+
+        public static LocText GetDate(int month, int day)
+        {
+            return new LocText($"{month} 月 {day} 日", $"{GetShortName(month)} {day}");
         }
 
         public static LocText GetMonthTitle(int year, int month)
@@ -58,7 +68,7 @@ namespace AmblyoBye.UI
         public static LocText GetDayDetail(int month, int day, int today, int seconds, int goalMinutes)
         {
             bool isToday = day == today;
-            LocText name = isToday ? new LocText("今天", "Today") : new LocText($"{month} 月 {day} 日", $"{GetShortName(month)} {day}");
+            LocText name = isToday ? new LocText("今天", "Today") : GetDate(month, day);
             if (today > 0 && day > today)
             {
                 return name;
@@ -115,9 +125,9 @@ namespace AmblyoBye.UI
             return MonthNames[month - 1].Substring(0, 3);
         }
 
-        private static string WithUnit(int number, string unit)
+        private static string WithUnit(string value, string unit)
         {
-            return $"{number} <size=20><color=#{ColorUtility.ToHtmlStringRGB(UITheme.TextSecondary)}>{unit}</color></size>";
+            return string.IsNullOrEmpty(unit) ? value : $"{value} <size=20><color=#{ColorUtility.ToHtmlStringRGB(UITheme.TextSecondary)}>{unit}</color></size>";
         }
     }
 }

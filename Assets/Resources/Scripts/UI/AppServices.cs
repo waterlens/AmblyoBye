@@ -1,6 +1,7 @@
 using System;
 using AmblyoBye.Cinema;
 using AmblyoBye.Core;
+using AmblyoBye.Gabor;
 using AmblyoBye.Media;
 using AmblyoBye.Therapy;
 using UnityEngine;
@@ -19,8 +20,9 @@ namespace AmblyoBye.UI
     {
         Library = 0,
         Therapy = 1,
-        Cinema = 2,
-        Stats = 3
+        Gabor = 2,
+        Cinema = 3,
+        Stats = 4
     }
 
     public sealed class ConfirmRequest
@@ -56,6 +58,15 @@ namespace AmblyoBye.UI
         public DailyUsageTracker Usage;
         public VideoThumbnailService Covers;
         public CinemaScreenController Cinema;
+
+        /// <summary>Results and choices of the Gabor training. Null after a fault, like everything here.</summary>
+        public GaborTrainingStore GaborStore;
+
+        /// <summary>What comes next in the Gabor training.</summary>
+        public GaborProgram GaborProgram;
+
+        /// <summary>The arena in which the Gabor blocks run.</summary>
+        public GaborArenaController Gabor;
 
         /// <summary>Provided by the HUD.</summary>
         public Action<string, ToastKind> ShowToast;

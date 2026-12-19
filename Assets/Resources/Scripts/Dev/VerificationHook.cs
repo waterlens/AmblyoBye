@@ -11,6 +11,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using AmblyoBye.Cinema;
 using AmblyoBye.Core;
+using AmblyoBye.Gabor;
 using AmblyoBye.Media;
 using AmblyoBye.Therapy;
 using AmblyoBye.UI;
@@ -41,7 +42,7 @@ namespace AmblyoBye.Dev
     /// </remarks>
     internal sealed class VerificationHook : MonoBehaviour
     {
-        private const int HookVersion = 8;
+        private const int HookVersion = 10;
         private const string IntentExtra = "verify";
         private const string CommandFile = "command.txt";
         private const string FinishedFile = "command.done";
@@ -79,6 +80,7 @@ namespace AmblyoBye.Dev
         {
             _app.KeepSilent();
             _commands.HoldRay();
+            _commands.Gabor.Step(Time.unscaledDeltaTime);
             if (_isBusy || Time.realtimeSinceStartup < _nextPoll)
             {
                 return;
@@ -918,12 +920,16 @@ namespace AmblyoBye.Dev
         internal const string Hud = "CinemaHudCanvas";
         internal const string Dialog = "ModalDialogCanvas";
         internal const string Toast = "ToastCanvas";
+
+        /// <summary>The two panels of the arena.</summary>
+        internal const string PauseBar = "GaborBarCanvas";
+        internal const string Card = "GaborCardCanvas";
         internal const float Opaque = 0.97f;
 
         private const float Faint = 0.02f;
         private const string TextPrefix = "text:";
 
-        private static readonly string[] PanelNames = { Hud, Toast, ControlCenter, Dialog };
+        private static readonly string[] PanelNames = { Hud, Toast, ControlCenter, Dialog, PauseBar, Card };
         private static readonly Vector3[] Corners = new Vector3[4];
 
         internal static List<RectTransform> GetPanels()
@@ -1287,10 +1293,13 @@ namespace AmblyoBye.Dev
     /// </summary>
     internal sealed class VerificationCamera
     {
+        private const float WidestView = 66f;
+
         private static readonly Vector2Int ReferenceSize = new Vector2Int(1480, 950);
         private static readonly Vector2 PanelCentre = new Vector2(740f, 470f);
         private static readonly Vector2 HudTopCentre = new Vector2(740f, 676f);
         private static readonly Color PanelBackground = new Color32(0x07, 0x0A, 0x10, 0xFF);
+        private static readonly Color ArenaGrey = new Color32(0x7F, 0x7F, 0x7F, 0xFF);
 
         private readonly List<Photo> _photos = new List<Photo>();
         private Camera _camera;
@@ -1305,6 +1314,15 @@ namespace AmblyoBye.Dev
             public float HalfHeight;
             public float Far;
             public Color Background;
+
+            /// <summary>In degrees, for a perspective picture. 0 = wide enough for the movie, the HUD below it and the Control Center.</summary>
+            public float FieldOfView;
+
+            /// <summary>In the arena there is no movie and no filter.</summary>
+            public bool IsArena;
+
+            /// <summary>An even grey can be exactly right.</summary>
+            public bool MayBeEmpty;
         }
 
         /// <summary>A picture, and all that is needed to calculate what it should show.</summary>
@@ -1314,6 +1332,9 @@ namespace AmblyoBye.Dev
             public Texture2D Pixels;
             public Color Background;
             public bool IsRightEye;
+            public bool MayBeEmpty;
+
+            /// <summary>Null when there is no filter to be seen.</summary>
             public FilterValues Filter;
             public int Frame;
             public float Seconds;
@@ -1327,7 +1348,7 @@ namespace AmblyoBye.Dev
             /// <summary>How much the left eye sees according to the picture, only for one of the filter alone.</summary>
             public float? Measured;
 
-            public float SeenPercent => IsRightEye ? Filter.RightPercent : Filter.LeftPercent;
+            public float SeenPercent => Filter == null ? 100f : IsRightEye ? Filter.RightPercent : Filter.LeftPercent;
         }
 
         /// <summary>The Control Center with everything in front of it: dialog, toast, open menus.</summary>
@@ -1353,6 +1374,47 @@ namespace AmblyoBye.Dev
                 Rotation = Quaternion.LookRotation(VerificationUi.GetPoint(movie, 0.5f, 0.5f) - eye, movie.up),
                 Far = 20f,
                 Background = GetSurroundings()
+            };
+        }
+
+        /// <summary>The pause bar or a card of the arena, from the front.</summary>
+        internal static Shot FrameCard(RectTransform panel)
+        {
+            const float Front = 0.45f;
+            const int Margin = 40;
+            Vector2 size = panel.rect.size;
+            float scale = panel.lossyScale.y;
+            return new Shot
+            {
+                Pixels = new Vector2Int(Mathf.RoundToInt(size.x) + 2 * Margin, Mathf.RoundToInt(size.y) + 2 * Margin),
+                Position = VerificationUi.GetPoint(panel, 0.5f, 0.5f) - panel.forward * Front,
+                Rotation = panel.rotation,
+                HalfHeight = (size.y * 0.5f + Margin) * scale,
+                Far = Front + 0.04f,
+                Background = ArenaGrey,
+                IsArena = true
+            };
+        }
+
+        /// <summary>
+        /// The patterns of the arena as the left eye sees them, straight from the front and about as fine as on the headset. It is
+        /// an even grey while the right eye trains.
+        /// </summary>
+        internal static Shot FrameStage()
+        {
+            GaborStage stage = VerificationApp.Require(Object.FindFirstObjectByType<GaborStage>(), "the stage of the arena");
+            return new Shot
+            {
+                Pixels = new Vector2Int(1600, 1000),
+                Position = VerificationApp.Require(Camera.main, "a main camera").transform.position,
+                Rotation = stage.transform.rotation,
+
+                // Behind the grey dome.
+                Far = 250f,
+                Background = ArenaGrey,
+                FieldOfView = 36f,
+                IsArena = true,
+                MayBeEmpty = true
             };
         }
 
@@ -1407,7 +1469,8 @@ namespace AmblyoBye.Dev
                         Pixels = Read(target, shot.Pixels.x, shot.Pixels.y),
                         Background = shot.Background,
                         IsRightEye = isRightEye,
-                        Filter = new FilterValues(screen?.Material != null ? screen.Material : app.Filter.sharedMaterial),
+                        MayBeEmpty = shot.MayBeEmpty,
+                        Filter = shot.IsArena ? null : new FilterValues(screen?.Material != null ? screen.Material : app.Filter.sharedMaterial),
                         Frame = Time.frameCount,
                         Seconds = Time.unscaledTime,
                         Corners = GetMovieCorners(camera, (RectTransform)app.Picture.transform)
@@ -1468,22 +1531,15 @@ namespace AmblyoBye.Dev
                 float content = MakeOpaque(photo.Pixels, photo.Background);
                 File.WriteAllBytes(VerificationLog.GetPath(photo.File), photo.Pixels.EncodeToPNG());
                 Object.Destroy(photo.Pixels);
-                if (photo.Filter == null)
+                if (photo.Filter != null)
                 {
-                    continue;
+                    entries.Add(DescribePhoto(photo));
                 }
-
-                string corners = string.Join(", ", Array.ConvertAll(photo.Corners, corner => FormattableString.Invariant($"[{corner.x:0.##}, {corner.y:0.##}]")));
-                entries.Add($"  {{\"file\": \"{photo.File}\", \"eye\": \"{(photo.IsRightEye ? "right" : "left")}\", \"frame\": {photo.Frame}, " +
-                            $"\"seconds\": {VerifyText.Number(photo.Seconds, "0.000")}, " +
-                            (photo.Movie != null ? $"\"movie\": \"{photo.Movie}\", " : string.Empty) +
-                            (photo.Measured.HasValue ? $"\"leftSeesPercentMeasured\": {Describe(photo.Measured.Value)}, " : string.Empty) +
-                            $"\"movieCorners\": [{corners}], {photo.Filter.Json}}}");
 
                 // An eye that is covered completely sees nothing, and that is what its picture has to show.
                 bool isEmpty = content < 0.002f;
                 answer?.Add($"{photo.File} content {VerifyText.Number(content * 100f, "0")}%");
-                if (isEmpty && photo.SeenPercent > 2f)
+                if (isEmpty && !photo.MayBeEmpty && photo.SeenPercent > 2f)
                 {
                     answer?.Fail("THE PICTURE IS EMPTY");
                 }
@@ -1491,6 +1547,16 @@ namespace AmblyoBye.Dev
 
             _photos.Clear();
             return entries;
+
+            static string DescribePhoto(Photo photo)
+            {
+                string corners = string.Join(", ", Array.ConvertAll(photo.Corners, corner => FormattableString.Invariant($"[{corner.x:0.##}, {corner.y:0.##}]")));
+                return $"  {{\"file\": \"{photo.File}\", \"eye\": \"{(photo.IsRightEye ? "right" : "left")}\", \"frame\": {photo.Frame}, " +
+                       $"\"seconds\": {VerifyText.Number(photo.Seconds, "0.000")}, " +
+                       (photo.Movie != null ? $"\"movie\": \"{photo.Movie}\", " : string.Empty) +
+                       (photo.Measured.HasValue ? $"\"leftSeesPercentMeasured\": {Describe(photo.Measured.Value)}, " : string.Empty) +
+                       $"\"movieCorners\": [{corners}], {photo.Filter.Json}}}";
+            }
 
             static string Describe(float percent) => float.IsNaN(percent) ? "null" : VerifyText.Number(percent);
         }
@@ -1562,8 +1628,7 @@ namespace AmblyoBye.Dev
             camera.orthographic = isFlat;
             camera.orthographicSize = isFlat ? shot.HalfHeight : 1f;
 
-            // Holds the movie, the HUD below it and the Control Center.
-            camera.fieldOfView = 66f;
+            camera.fieldOfView = shot.FieldOfView > 0f ? shot.FieldOfView : WidestView;
             camera.nearClipPlane = isFlat ? 0.001f : 0.05f;
             camera.farClipPlane = shot.Far;
             camera.targetTexture = target;
@@ -2020,7 +2085,7 @@ namespace AmblyoBye.Dev
     internal sealed class VerificationCommands
     {
         private const string CommandNames = "wait, ready, state, open, close, hud, play, pause, resume, stop, seek, clearview, type, scroll, " +
-                                            "click, hover, covers, dump, snapshot, series, story, perf, sound";
+                                            "click, hover, covers, dump, snapshot, series, story, perf, sound, gabor";
 
         // Longer than every fade of the interface.
         private const float FadeSeconds = 0.4f;
@@ -2033,7 +2098,7 @@ namespace AmblyoBye.Dev
 
         private static readonly Type[] PageTypes =
         {
-            typeof(LibraryTabView), typeof(TherapyTabView), typeof(CinemaTabView), typeof(ProgressStatsView)
+            typeof(LibraryTabView), typeof(TherapyTabView), typeof(GaborTabView), typeof(CinemaTabView), typeof(ProgressStatsView)
         };
 
         // Beginnings are dark and ends are credits.
@@ -2050,7 +2115,10 @@ namespace AmblyoBye.Dev
         internal VerificationCommands(VerificationApp app)
         {
             _app = app;
+            Gabor = new VerificationGabor(app);
         }
+
+        internal VerificationGabor Gabor { get; }
 
         /// <summary>The ray of "hover" stays, so that a picture from the headset itself can show what it does.</summary>
         internal void EndBatch()
@@ -2153,6 +2221,8 @@ namespace AmblyoBye.Dev
                 case "sound":
                     _app.SetSilent(!IsOn(args));
                     return null;
+                case "gabor":
+                    return Gabor.Execute(args, answer);
                 default:
                     throw new VerifyException("unknown command. There are: " + CommandNames);
             }
@@ -2168,12 +2238,12 @@ namespace AmblyoBye.Dev
             };
         }
 
-        private static IEnumerator Pause(float seconds)
+        internal static IEnumerator Pause(float seconds)
         {
             yield return new WaitForSecondsRealtime(seconds);
         }
 
-        private static IEnumerator WaitFor(Func<bool> isDone, float seconds, string complaint)
+        internal static IEnumerator WaitFor(Func<bool> isDone, float seconds, string complaint)
         {
             float end = Time.realtimeSinceStartup + seconds;
             while (!isDone())
@@ -2206,6 +2276,7 @@ namespace AmblyoBye.Dev
             return $"{DescribePlayback()}; continue watching: {last}; clear view {clearView}; left share {therapy.LeftSharePercent}%, " +
                    $"trains {therapy.AmblyopicEye}, {(therapy.SmoothMorph ? "drift" : "jump")}; {_app.Library.Count} movies; " +
                    $"{_app.CoverCount} covers; {DescribeSound()}; trained today {_app.Services.Usage?.GetTodaySeconds()} s; panels: {DescribePanels()}; " +
+                   (Gabor.IsOpen ? "THE ARENA IS OPEN, see gabor state; " : string.Empty) +
                    new FilterValues(_app.Filter.sharedMaterial);
         }
 
@@ -2460,6 +2531,12 @@ namespace AmblyoBye.Dev
         private IEnumerator TakePictures(string name, VerifyAnswer answer)
         {
             string file = VerifyText.ToFileName(name);
+            if (Gabor.IsOpen)
+            {
+                yield return TakeArena(name, file, answer);
+                yield break;
+            }
+
             bool isPanelOpen = VerificationUi.GetOpacity(VerificationUi.ControlCenter) > 0f;
             if (isPanelOpen)
             {
@@ -2477,6 +2554,20 @@ namespace AmblyoBye.Dev
             answer.Add(new FilterValues(_app.Filter.sharedMaterial).ToString());
             yield return _camera.Take(_app, scene, true, file + "_right", answer);
             SavePictures(file + "_filter.json", _camera.Develop(answer));
+        }
+
+        // No picture of the right eye: that one needs the filter, and the arena has stowed it away.
+        private IEnumerator TakeArena(string name, string file, VerifyAnswer answer)
+        {
+            RectTransform panel = VerificationUi.GetPanels().FindLast(candidate => candidate.name == VerificationUi.PauseBar || candidate.name == VerificationUi.Card);
+            if (panel != null)
+            {
+                yield return _camera.Take(_app, VerificationCamera.FrameCard(panel), false, file + "_panel", answer);
+            }
+
+            Dump(name, answer);
+            yield return _camera.Take(_app, VerificationCamera.FrameStage(), false, file + "_left", answer);
+            _camera.Develop(answer);
         }
 
         // "series NAME 10 5 480": ten times every five seconds, 480 pixels wide.

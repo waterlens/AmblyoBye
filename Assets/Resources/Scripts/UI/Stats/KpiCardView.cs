@@ -27,6 +27,11 @@ namespace AmblyoBye.UI
             _value = UIBuilder.CreateLabel(_card, "Value", 0f, 30f, Width, 52f, string.Empty, 40f);
         }
 
+        public bool IsVisible
+        {
+            set => _card.gameObject.SetActive(value);
+        }
+
         public KpiCardView AddProgress()
         {
             _progress = UIBuilder.CreateProgressBar(_card, "Progress", 0f, 95f, ProgressWidth, 4f);

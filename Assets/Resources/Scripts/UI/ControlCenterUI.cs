@@ -20,12 +20,13 @@ namespace AmblyoBye.UI
         private static readonly LocText[] TabNames =
         {
             new LocText("媒体库", "Library"),
-            new LocText("训练", "Training"),
+            new LocText("分视", "Dichoptic"),
+            new LocText("知觉", "Gabor"),
             new LocText("影院", "Cinema"),
             new LocText("统计", "Progress"),
         };
 
-        private static readonly UIIcon[] TabIcons = { UIIcon.Library, UIIcon.Eye, UIIcon.Cinema, UIIcon.Chart };
+        private static readonly UIIcon[] TabIcons = { UIIcon.Library, UIIcon.Eye, UIIcon.Gabor, UIIcon.Cinema, UIIcon.Chart };
 
         private AppServices _services;
         private RectTransform _canvas;
@@ -68,9 +69,15 @@ namespace AmblyoBye.UI
             _canvas.gameObject.SetActive(wasActive);
         }
 
+        /// <summary>Does nothing while the Gabor arena is open: nothing may come between the viewer and the flashes.</summary>
         /// <param name="tab">null opens the last page.</param>
         public void Open(ControlCenterTab? tab = null)
         {
+            if (_services.Gabor != null && _services.Gabor.IsOpen)
+            {
+                return;
+            }
+
             bool isOpening = !IsOpen;
             if (isOpening)
             {
@@ -163,6 +170,7 @@ namespace AmblyoBye.UI
             {
                 new ControlCenterUIPage("LibraryPage", canvas, services, page => page.AddComponent<LibraryTabView>()),
                 new ControlCenterUIPage("TherapyPage", canvas, services, page => page.AddComponent<TherapyTabView>()),
+                new ControlCenterUIPage("GaborPage", canvas, services, page => page.AddComponent<GaborTabView>()),
                 new ControlCenterUIPage("CinemaPage", canvas, services, page => page.AddComponent<CinemaTabView>()),
                 new ControlCenterUIPage("StatsPage", canvas, services, page => page.AddComponent<ProgressStatsView>()),
             };

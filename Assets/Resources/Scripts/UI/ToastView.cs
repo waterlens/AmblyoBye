@@ -15,6 +15,7 @@ namespace AmblyoBye.UI
     /// Two capsules take turns, so a new message never changes the one that is fading. Every capsule gives up the pointer before
     /// it is switched off: when a target vanishes under a ray, XRI reports the new target first and then the loss of the old one,
     /// and the thumbstick would stay on locomotion.
+    /// In the Gabor arena they rest. The goal, the rest reminder and the last problem are shown after it.
     /// </remarks>
     public sealed class ToastView : MonoBehaviour
     {
@@ -48,7 +49,12 @@ namespace AmblyoBye.UI
         private ToastCountdown _countdown;
         private ToastMessage _resumed;
         private ToastMessage _goal;
-        private ToastMessage _waiting;
+
+        // Shown one after another, in this order, as soon as nothing else is there.
+        private ToastMessage _waitingGoal;
+        private ToastMessage _waitingRest;
+        private ToastMessage _waitingProblem;
+        private bool _isResting;
         private bool _isPanelOpen;
 
         public static ToastView Create(Transform hudAnchor, Transform panelAnchor, AppServices services)
@@ -85,6 +91,25 @@ namespace AmblyoBye.UI
             _canvas.localScale = Vector3.one * scale;
             _canvas.localRotation = isOpen ? Quaternion.identity : CinemaHudView.Upright;
             _canvas.localPosition = new Vector3(0f, isOpen ? PanelModeBottomPx * scale : 0f, DepthMetres);
+        }
+
+        /// <summary>While they rest nothing is shown. What is still worth knowing later comes up when the rest ends.</summary>
+        public void SetResting(bool isResting)
+        {
+            _isResting = isResting;
+            if (isResting)
+            {
+                // Its button belongs to a moment that will be over.
+                _current.Dismiss();
+            }
+
+            enabled = true;
+        }
+
+        /// <summary>The viewer has rested in the meantime.</summary>
+        public void DropRestReminder()
+        {
+            _waitingRest = null;
         }
 
         private void Build(AppServices services)
@@ -139,18 +164,34 @@ namespace AmblyoBye.UI
         {
             // The headset may have slept since the last frame.
             float deltaTime = Mathf.Min(Time.unscaledDeltaTime, 0.1f);
+            if (_isResting)
+            {
+                enabled = false;
+                return;
+            }
+
             bool isCounting = _countdown.Refresh(GetBottom());
             MakeRoom();
             bool isShowing = _current.Tick(deltaTime);
-            if (!isShowing && _waiting != null)
+            if (!isShowing && TryTakeWaiting(out ToastMessage next))
             {
-                ToastMessage next = _waiting;
-                _waiting = null;
                 Show(next);
                 isShowing = true;
             }
 
             enabled = isCounting || isShowing;
+        }
+
+        private bool TryTakeWaiting(out ToastMessage message)
+        {
+            return TryTake(ref _waitingGoal, out message) || TryTake(ref _waitingRest, out message) || TryTake(ref _waitingProblem, out message);
+        }
+
+        private static bool TryTake(ref ToastMessage place, out ToastMessage message)
+        {
+            message = place;
+            place = null;
+            return message != null && (message.IsValid == null || message.IsValid());
         }
 
         // Nothing covers the open popover of the HUD, and it covers nothing.
@@ -166,6 +207,17 @@ namespace AmblyoBye.UI
 
         private void Show(ToastMessage message)
         {
+            if (_isResting)
+            {
+                // Everything else only says what has just happened.
+                if (message.Kind == ToastKind.Warning || message.Kind == ToastKind.Error)
+                {
+                    _waitingProblem = message;
+                }
+
+                return;
+            }
+
             if (message.Seconds <= 0f)
             {
                 message.Seconds = message.Action != null ? ActionSeconds : GetReadingSeconds(message.Title);
@@ -218,7 +270,12 @@ namespace AmblyoBye.UI
 
         private void OnAutoNextChanged()
         {
-            _countdown.Refresh(GetBottom());
+            // While they rest it may only leave.
+            if (!_isResting || !_playback.IsAutoNextPending)
+            {
+                _countdown.Refresh(GetBottom());
+            }
+
             enabled = true;
         }
 
@@ -323,6 +380,12 @@ namespace AmblyoBye.UI
                 Seconds = GoalSeconds,
                 HasGlow = true
             };
+            if (_isResting)
+            {
+                _waitingGoal = _goal;
+                return;
+            }
+
             Show(_goal);
         }
 
@@ -340,9 +403,9 @@ namespace AmblyoBye.UI
             };
 
             // Both can fall on the same moment. The good news comes first.
-            if (_goal != null && _current.Message == _goal)
+            if (_isResting || (_goal != null && _current.Message == _goal))
             {
-                _waiting = message;
+                _waitingRest = message;
                 return;
             }
 

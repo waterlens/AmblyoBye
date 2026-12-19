@@ -5,6 +5,7 @@ using System.IO;
 using System.Text;
 using AmblyoBye.Cinema;
 using AmblyoBye.Core;
+using AmblyoBye.Gabor;
 using AmblyoBye.Media;
 using AmblyoBye.Therapy;
 using AmblyoBye.UI;
@@ -44,6 +45,9 @@ public class DichopticMovieSceneManager : MonoBehaviour
 
     // Quest keeps the app alive for days. After a break of this length somebody starts to watch, not continues.
     private static readonly TimeSpan NewSessionAfter = TimeSpan.FromMinutes(10.0);
+
+    // As long as the pause after which the rest reminder counts from zero again.
+    private static readonly TimeSpan RestedAfter = TimeSpan.FromMinutes(1.0);
 
     public static DichopticMovieSceneManager Instance;
 
@@ -103,6 +107,11 @@ public class DichopticMovieSceneManager : MonoBehaviour
     private bool _continuesOnReturn;
     private DateTime _awaySinceUtc;
 
+    private GaborEye? _suggestedEye;
+    private bool _isArenaOpen;
+    private bool _isArenaTraining;
+    private bool _beginsSessionAfterArena;
+
     private struct FrameStep
     {
         public string Name;
@@ -111,6 +120,8 @@ public class DichopticMovieSceneManager : MonoBehaviour
     }
 
     public AppServices Services { get; } = new AppServices();
+
+    private bool IsArenaOpen => Services.Gabor != null && Services.Gabor.IsOpen;
 
     // ---------------------------------------------------------------------------------------------- start
 
@@ -130,6 +141,7 @@ public class DichopticMovieSceneManager : MonoBehaviour
         _frameSteps = new[]
         {
             new FrameStep { Name = "Saving", Run = () => PersistenceHub.Tick(Time.unscaledDeltaTime) },
+            new FrameStep { Name = "Gabor arena", Run = UpdateArena },
             new FrameStep { Name = "Movie library", Run = UpdateLibrary },
             new FrameStep { Name = "Covers", Run = UpdateCovers },
             new FrameStep { Name = "Viewing time", Run = UpdateViewingTime },
@@ -187,6 +199,7 @@ public class DichopticMovieSceneManager : MonoBehaviour
             ("HUD", CreateHud),
             ("Toasts", CreateToasts),
             ("Picture surface", CreatePictureSurface),
+            ("Gabor arena", CreateArena),
             ("Control Center", CreateControlCenter),
             ("Dialog", CreateDialog),
             ("Library page", PrepareLibraryPage),
@@ -275,6 +288,7 @@ public class DichopticMovieSceneManager : MonoBehaviour
         Attempt("Favorites", () => Services.Favorites = FavoritesStore.Shared);
         Attempt("Prescriptions", () => Services.Profiles = TherapyProfileStore.Shared);
         Attempt("Statistics", () => Services.Usage = DailyUsageTracker.Shared);
+        Attempt("Gabor results", () => Services.GaborStore = GaborTrainingStore.Shared);
     }
 
     private void CreateModules()
@@ -306,6 +320,11 @@ public class DichopticMovieSceneManager : MonoBehaviour
             playback.Initialize(videoPlayer, Services.Library, Services.History, Services.Settings);
             Services.Playback = playback;
         });
+
+        if (Services.GaborStore != null)
+        {
+            Attempt("Gabor programme", () => Services.GaborProgram = new GaborProgram(Services.GaborStore, () => GaborDisplay.MaxSafeCpd));
+        }
     }
 
     // Before any view exists, so that a faulty view cannot come between the modules.
@@ -328,6 +347,13 @@ public class DichopticMovieSceneManager : MonoBehaviour
         {
             _picture.MovieTextureChanged += ShowMovieInPreviews;
         }
+
+        if (Services.Therapy != null)
+        {
+            Services.Therapy.ParametersChanged += SuggestEye;
+        }
+
+        SuggestEye();
     }
 
     private void CreateHud()
@@ -350,6 +376,24 @@ public class DichopticMovieSceneManager : MonoBehaviour
     {
         var picture = (RectTransform)videoPlayer.transform;
         CreateView(picture, () => ScreenPointerSurface.Create(picture, Services, _hud));
+    }
+
+    // On an object of its own: what is left of an arena that failed halfway goes with it.
+    private void CreateArena()
+    {
+        var host = new GameObject("Gabor Arena");
+        try
+        {
+            GaborArenaController arena = GaborArenaController.Create(host, Services);
+            arena.OpenChanged += OnArenaOpenChanged;
+            Services.Gabor = arena;
+        }
+        catch
+        {
+            host.SetActive(false);
+            Destroy(host);
+            throw;
+        }
     }
 
     private void CreateControlCenter()
@@ -426,6 +470,16 @@ public class DichopticMovieSceneManager : MonoBehaviour
             _picture.MovieTextureChanged -= ShowMovieInPreviews;
         }
 
+        if (Services.Therapy != null)
+        {
+            Services.Therapy.ParametersChanged -= SuggestEye;
+        }
+
+        if (Services.Gabor != null)
+        {
+            Services.Gabor.OpenChanged -= OnArenaOpenChanged;
+        }
+
         Attempt("Movie library", () => Services.Library?.Dispose());
         Attempt("Covers", () => Services.Covers?.Dispose());
         Destroy(_filterInstance);
@@ -458,14 +512,35 @@ public class DichopticMovieSceneManager : MonoBehaviour
         }
     }
 
+    // The arena says when it opens and closes. It is also asked in every frame: whatever happens in there, nothing out here may
+    // stay switched off after it.
+    private void UpdateArena()
+    {
+        _isArenaTraining = false;
+        FollowArena();
+        if (_isArenaOpen)
+        {
+            KeepMoviePaused();
+            _isArenaTraining = Services.Gabor.IsTraining;
+        }
+    }
+
+    // New files and covers wait for the next rest: taking them over can cost a frame, and a flash lasts only a few.
     private void UpdateLibrary()
     {
-        Services.Library?.Update();
+        if (!_isArenaTraining)
+        {
+            Services.Library?.Update();
+        }
     }
 
     private void UpdateCovers()
     {
-        if (Services.Covers != null)
+        if (Services.Covers != null && _isArenaOpen)
+        {
+            Services.Covers.IsMoviePlaying = true;
+        }
+        else if (Services.Covers != null)
         {
             Services.Covers.IsMoviePlaying = Services.Playback != null && Services.Playback.IsPlaying;
             Services.Covers.Update();
@@ -481,7 +556,8 @@ public class DichopticMovieSceneManager : MonoBehaviour
             Services.Therapy.SetViewingActive(isTreated);
         }
 
-        Services.Session?.Tick(Time.deltaTime, isTreated);
+        // The day's goal counts both kinds of training. Everything above is about the movie alone.
+        Services.Session?.Tick(Time.deltaTime, isTreated || _isArenaTraining);
     }
 
     // ---------------------------------------------------------------------------------------------- connections
@@ -552,12 +628,124 @@ public class DichopticMovieSceneManager : MonoBehaviour
         bool isOpen = _controlCenter != null && _controlCenter.IsOpen;
         if (_hud != null)
         {
-            Attempt("HUD", () => _hud.SetPanelOpen(isOpen));
+            // Also rests in the arena, and with it the clicks and the thumbstick over the picture.
+            Attempt("HUD", () => _hud.SetPanelOpen(isOpen || IsArenaOpen));
         }
 
         if (_toasts != null)
         {
             Attempt("Toasts", () => _toasts.SetPanelOpen(isOpen));
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------- Gabor arena
+
+    // The eye for a first Gabor training, until the viewer picks one. A balanced treatment says nothing new about it.
+    private void SuggestEye()
+    {
+        float bias = Services.Therapy != null ? Services.Therapy.Parameters.EyeBias : _legacySettings.GetEyeBiasValue();
+        GaborEye? eye = GetTrainedEye(bias);
+        if (Services.GaborStore != null && eye.HasValue && eye != _suggestedEye)
+        {
+            _suggestedEye = eye;
+            Attempt("Gabor results", () => Services.GaborStore.SuggestEye(eye.Value));
+        }
+    }
+
+    private GaborEye? GetTrainedEye(float bias)
+    {
+        const float Balanced = 0.5f;
+        if (bias != Balanced)
+        {
+            return bias < Balanced ? GaborEye.Right : GaborEye.Left;
+        }
+
+        switch (Services.Settings?.LastTrainedEye)
+        {
+            case AmblyopicEye.Left:
+                return GaborEye.Left;
+            case AmblyopicEye.Right:
+                return GaborEye.Right;
+            default:
+                return null;
+        }
+    }
+
+    private void OnArenaOpenChanged(bool isOpen)
+    {
+        Attempt("Gabor arena", FollowArena);
+    }
+
+    private void FollowArena()
+    {
+        bool isOpen = IsArenaOpen;
+        if (isOpen == _isArenaOpen)
+        {
+            return;
+        }
+
+        _isArenaOpen = isOpen;
+        if (isOpen)
+        {
+            EnterArena();
+        }
+        else
+        {
+            LeaveArena();
+        }
+    }
+
+    private void EnterArena()
+    {
+        if (_toasts != null)
+        {
+            Attempt("Toasts", () => _toasts.SetResting(true));
+        }
+
+        Attempt("Playback", KeepMoviePaused);
+        if (_controlCenter != null)
+        {
+            Attempt("Control Center", _controlCenter.Close);
+        }
+
+        TellPanelState();
+    }
+
+    // The movie stays paused: the viewer decides what comes next.
+    private void LeaveArena()
+    {
+        if (_beginsSessionAfterArena)
+        {
+            _beginsSessionAfterArena = false;
+            BeginSession();
+        }
+        else
+        {
+            // The viewer may have turned the arena to another side of the room.
+            Attempt("Screen position", BringScreenIntoView);
+        }
+
+        if (_controlCenter != null)
+        {
+            Attempt("Control Center", () => _controlCenter.Open(ControlCenterTab.Gabor));
+        }
+
+        TellPanelState();
+
+        // Last, so that they come up in front of the panel.
+        if (_toasts != null)
+        {
+            Attempt("Toasts", () => _toasts.SetResting(false));
+        }
+    }
+
+    // Also takes back the wish to play a file that is still being opened, and the countdown to the next episode.
+    private void KeepMoviePaused()
+    {
+        MoviePlaybackController playback = Services.Playback;
+        if (playback != null && (playback.IsRunning || playback.IsAutoNextPending))
+        {
+            playback.Pause();
         }
     }
 
@@ -584,9 +772,10 @@ public class DichopticMovieSceneManager : MonoBehaviour
         return selected != null && selected.TryGetComponent(out TMP_InputField field) && field.isFocused;
     }
 
+    // The arena has a meaning of its own for both buttons.
     private void OnPanelButton()
     {
-        if (_controlCenter != null)
+        if (_controlCenter != null && !IsArenaOpen)
         {
             _controlCenter.Toggle();
         }
@@ -594,6 +783,11 @@ public class DichopticMovieSceneManager : MonoBehaviour
 
     private void OnClearViewButton()
     {
+        if (IsArenaOpen)
+        {
+            return;
+        }
+
         if (_dialog != null && _dialog.IsOpen)
         {
             _dialog.Cancel();
@@ -696,6 +890,11 @@ public class DichopticMovieSceneManager : MonoBehaviour
 
         _isAway = true;
         _awaySinceUtc = DateTime.UtcNow;
+        if (IsArenaOpen)
+        {
+            Attempt("Gabor arena", Services.Gabor.Pause);
+        }
+
         MoviePlaybackController playback = Services.Playback;
         if (playback == null)
         {
@@ -714,13 +913,40 @@ public class DichopticMovieSceneManager : MonoBehaviour
         _isAway = false;
         bool continues = _continuesOnReturn;
         _continuesOnReturn = false;
-        if (DateTime.UtcNow - _awaySinceUtc >= NewSessionAfter)
+        TimeSpan away = DateTime.UtcNow - _awaySinceUtc;
+        if (away >= RestedAfter && _toasts != null)
+        {
+            Attempt("Toasts", _toasts.DropRestReminder);
+        }
+
+        if (IsArenaOpen)
+        {
+            ReturnToArena(away);
+        }
+        else if (away >= NewSessionAfter)
         {
             BeginSession();
         }
         else if (continues && Services.Playback.State != PlaybackState.Error)
         {
             Services.Playback.Play();
+        }
+    }
+
+    // The arena waits with its pause bar. What belongs to the movie follows when the viewer leaves it.
+    private void ReturnToArena(TimeSpan away)
+    {
+        if (away < NewSessionAfter)
+        {
+            return;
+        }
+
+        _beginsSessionAfterArena = true;
+
+        // A Gabor session goes on only on the day it was begun.
+        if (_awaySinceUtc.ToLocalTime().Date != DateTime.Now.Date)
+        {
+            Attempt("Gabor arena", Services.Gabor.SaveAndExit);
         }
     }
 

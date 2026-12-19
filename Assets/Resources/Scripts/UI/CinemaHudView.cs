@@ -64,7 +64,7 @@ namespace AmblyoBye.UI
             return view;
         }
 
-        /// <summary>The HUD steps aside while the Control Center is open.</summary>
+        /// <summary>The HUD steps aside while the Control Center or the Gabor arena is open.</summary>
         public void SetPanelOpen(bool isOpen)
         {
             if (IsPanelOpen == isOpen)

@@ -68,6 +68,7 @@ namespace AmblyoBye.Core
             FavoritesStore.ResetShared();
             TherapyProfileStore.ResetShared();
             DailyUsageTracker.ResetShared();
+            Gabor.GaborTrainingStore.ResetShared();
         }
 #endif
 

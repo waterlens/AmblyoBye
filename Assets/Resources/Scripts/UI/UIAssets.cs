@@ -93,7 +93,10 @@ namespace AmblyoBye.UI
         FastForward,
 
         /// <summary>Three lines.</summary>
-        Menu
+        Menu,
+
+        /// <summary>Round patch of upright bars that fade to the edge.</summary>
+        Gabor
     }
 
     /// <summary>
@@ -1022,6 +1025,9 @@ namespace AmblyoBye.UI
                     case UIIcon.Eye:
                         OpenEye();
                         break;
+                    case UIIcon.Gabor:
+                        Grating();
+                        break;
                     case UIIcon.EyeOff:
                         OpenEye();
                         Cut();
@@ -1289,6 +1295,20 @@ namespace AmblyoBye.UI
                 Disc(12f, 12f, 4.8f);
                 Draw();
                 Disc(12f, 12f, 2.8f);
+            }
+
+            // The bars get shorter and thinner towards the edge, and every bar towards its ends.
+            private void Grating()
+            {
+                for (int i = -2; i <= 2; i++)
+                {
+                    float x = 12f + i * 4.3f;
+                    float strength = Mathf.Exp(-i * i * 0.2f);
+                    float length = 9.8f * Mathf.Sqrt(1f - i * i * 0.185f);
+                    float half = 1.75f * strength;
+                    Shape(0.35f, x, 12f - length, x + half * 0.72f, 12f - length * 0.5f, x + half, 12f, x + half * 0.72f, 12f + length * 0.5f,
+                        x, 12f + length, x - half * 0.72f, 12f + length * 0.5f, x - half, 12f, x - half * 0.72f, 12f - length * 0.5f);
+                }
             }
 
             private void Ten()

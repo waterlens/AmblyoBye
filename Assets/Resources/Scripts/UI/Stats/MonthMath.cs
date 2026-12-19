@@ -9,8 +9,8 @@ namespace AmblyoBye.UI
     internal static class MonthMath
     {
         public const int MaxDays = 31;
-        public const float PlotHeight = 358f;
-        public const float Baseline = 372f;
+        public const float PlotHeight = 278f;
+        public const float Baseline = 292f;
         public const float BarWidth = 10f;
         public const float SlotWidth = 35f;
         public const float EmptyBarHeight = 4f;
